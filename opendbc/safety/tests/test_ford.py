@@ -5,6 +5,7 @@ import unittest
 
 import opendbc.safety.tests.common as common
 from opendbc.safety.tests.mads_common import MadsLateralOnBrakeTestBase, MadsSteeringModeOnBrake
+from opendbc.car.ford import fordcan
 from opendbc.car.ford.carcontroller import MAX_LATERAL_ACCEL
 from opendbc.car.ford.values import FordSafetyFlags
 from opendbc.car.structs import CarParams
@@ -389,6 +390,58 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
     self._rx(self._pcm_status_msg(False))
     for signal in ("CcAslButtnSetIncPress", "CcAslButtnSetDecPress"):
       self.assertFalse(self._tx(self._set_button_msg(signal, 0)), f"{signal} after disengage")
+
+  # setgate2pnw end-to-end: the REAL fordcan.create_button_msg frame, built while the driver holds every
+  # button on Steering_Data_FD1 (all signals at their max raw value), run through the safety TX hook.
+  def _builder_msg(self, bus: int, **press):
+    sigs = self.packer.dbc.name_to_msg["Steering_Data_FD1"].sigs
+    held = {name: (1 << s.size) - 1 for name, s in sigs.items()}
+    addr, dat, bus = fordcan.create_button_msg(self.packer, bus, held, **press)
+    return libsafety_py.make_CANPacket(addr, bus, dat)
+
+  def _builder_tx_all_buses(self, **press):
+    return [self._tx(self._builder_msg(bus, **press)) for bus in (0, 2)]
+
+  def test_builder_cancel_passes_while_driver_holds_buttons(self):
+    """openpilot must be able to cancel stock ACC whatever the driver holds, with or without authority."""
+    self._mads_apply(False)
+    for allowed in (False, True):
+      self._rx(self._pcm_status_msg(True))
+      self.safety.set_controls_allowed(allowed)
+      self.assertEqual([True, True], self._builder_tx_all_buses(cancel=True), f"controls_allowed={allowed}")
+
+  def test_builder_tja_toggle_passes_without_authority(self):
+    self._mads_apply(False)
+    for enabled in (False, True):
+      self._rx(self._pcm_status_msg(enabled))
+      self.safety.set_controls_allowed(False)
+      self.assertEqual([True, True], self._builder_tx_all_buses(tja_toggle=True), f"cruise={enabled}")
+
+  def test_builder_engaged_presses_pass(self):
+    """CC resume and the ICBM SET+/- taps are sent only while engaged (controls_allowed)."""
+    self._mads_apply(False)
+    self._rx(self._pcm_status_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+    for press in ("resume", "set_inc", "set_dec"):
+      self.assertEqual([True, True], self._builder_tx_all_buses(**{press: True}), press)
+
+  def test_builder_lateral_only_presses(self):
+    """madsresume RESUME and gasset SET- pass out of the MADS lateral-only state; SET+ does not."""
+    self._mads_apply(True)
+    self._mads_engage()
+    self._mads_brake(True)
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertEqual([True, True], self._builder_tx_all_buses(resume=True))
+    self.assertEqual([True, True], self._builder_tx_all_buses(set_dec=True))
+    self.assertEqual([False, False], self._builder_tx_all_buses(set_inc=True))
+
+  def test_builder_own_press_still_blocked_without_authority(self):
+    self._mads_apply(False)
+    self._rx(self._pcm_status_msg(False))
+    self.safety.set_controls_allowed(False)
+    for press in ("resume", "set_inc", "set_dec"):
+      self.assertEqual([False, False], self._builder_tx_all_buses(**{press: True}), press)
 
   def test_resume_gate_unchanged_with_mads_off(self):
     """With MADS off, controls_allowed_lateral is permanently false, so this reads byte-for-byte as

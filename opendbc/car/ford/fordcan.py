@@ -318,18 +318,12 @@ def create_button_msg(packer, bus: int, stock_values: dict, cancel=False, resume
     "AslButtnOnOffCnclPress",
     "AslButtnOnOffPress",
     "LaSwtchPos_D_Stat",
-    "CcAslButtnCnclResPress",
     "CcAslButtnDeny_B_Actl",
     "CcAslButtnIndxDecPress",
     "CcAslButtnIndxIncPress",
     "CcAslButtnOffCnclPress",
     "CcAslButtnOnOffCncl",
     "CcAslButtnOnPress",
-    "CcAslButtnResDecPress",
-    "CcAslButtnResIncPress",
-    "CcAslButtnSetDecPress",
-    "CcAslButtnSetIncPress",
-    "CcAslButtnSetPress",
     "CcButtnOffPress",
     "CcButtnOnOffCnclPress",
     "CcButtnOnOffPress",
@@ -346,12 +340,15 @@ def create_button_msg(packer, bus: int, stock_values: dict, cancel=False, resume
     "CcAslButtnCnclPress": 1 if cancel else 0,      # CC cancel button
     "CcAsllButtnResPress": 1 if resume else 0,      # CC resume button
     "TjaButtnOnOffPress": 1 if tja_toggle else 0,   # LCA/TJA toggle button
+    # setgate2pnw: the set/resume variants are NOT passed through from the driver. ford.h blocks any frame
+    # carrying one without authority, so a copied driver press would drop openpilot's cancel. Each frame
+    # carries only the button openpilot presses; the driver's own frames still reach the car (fwd hook).
+    # icbm2pnw / gasset2pnw: SET +/- taps steer or set the STOCK ACC set speed.
+    "CcAslButtnSetIncPress": 1 if set_inc else 0,
+    "CcAslButtnSetDecPress": 1 if set_dec else 0,
+    "CcAslButtnSetPress": 0,
+    "CcAslButtnResIncPress": 0,
+    "CcAslButtnResDecPress": 0,
+    "CcAslButtnCnclResPress": 0,
   })
-  # icbm2pnw: spoof the driver's SET +/- taps to steer the STOCK ACC set speed (Intelligent Cruise
-  # Button Management). Only overrides the passthrough when requested; 0x083 is already in the Ford
-  # safety TX allowlist (same message as cancel/resume above) — no panda change involved.
-  if set_inc:
-    values["CcAslButtnSetIncPress"] = 1
-  if set_dec:
-    values["CcAslButtnSetDecPress"] = 1
   return packer.make_can_msg("Steering_Data_FD1", bus, values)
