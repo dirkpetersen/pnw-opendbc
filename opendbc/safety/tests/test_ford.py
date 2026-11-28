@@ -334,6 +334,62 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
     self.assertFalse(self._tx(self._acc_button_msg(Buttons.RESUME, 0)),
                      "no authority -> resume must stay blocked")
 
+  # setgate2pnw: every set/resume variant on Steering_Data_FD1 -> (signal, also allowed by lateral authority)
+  SET_BUTTONS = (
+    ("CcAslButtnSetPress", False),
+    ("CcAslButtnSetIncPress", False),
+    ("CcAslButtnResIncPress", False),
+    ("CcAslButtnResDecPress", False),
+    ("CcAslButtnCnclResPress", False),
+    ("CcAslButtnSetDecPress", True),  # gasset2pnw SET- out of the MADS lateral-only state
+  )
+
+  def _set_button_msg(self, signal: str, bus: int, cancel: bool = False):
+    values = {signal: 1, "CcAslButtnCnclPress": 1 if cancel else 0}
+    return self.packer.make_can_msg_safety("Steering_Data_FD1", bus, values)
+
+  def test_set_buttons_need_controls_allowed(self):
+    """setgate2pnw: with ACC on but not engaged a Set press engages ACC, so no authority -> blocked."""
+    self._mads_apply(False)
+    for signal, _ in self.SET_BUTTONS:
+      for allowed in (False, True):
+        self.safety.set_controls_allowed(allowed)
+        for bus in (0, 2):
+          self.assertEqual(allowed, self._tx(self._set_button_msg(signal, bus)), f"{signal} bus {bus} allowed={allowed}")
+
+  def test_set_buttons_lateral_only(self):
+    """Only SET- (gasset2pnw) is accepted with lateral authority alone; every other variant is not."""
+    self._mads_apply(True)
+    self._mads_engage()
+    self._mads_brake(True)
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self.assertFalse(self.safety.get_controls_allowed())
+    for signal, lateral_ok in self.SET_BUTTONS:
+      for bus in (0, 2):
+        self.assertEqual(lateral_ok, self._tx(self._set_button_msg(signal, bus)), f"{signal} bus {bus}")
+
+  def test_set_buttons_no_cancel_bypass(self):
+    """A frame carrying cancel plus a set bit is still blocked by the set gate (cancel is legal here)."""
+    self._mads_apply(False)
+    self._rx(self._pcm_status_msg(True))
+    self.safety.set_controls_allowed(False)
+    self.assertTrue(self._tx(self._acc_button_msg(Buttons.CANCEL, 0)), "cancel alone must pass")
+    for signal, _ in self.SET_BUTTONS:
+      self.assertFalse(self._tx(self._set_button_msg(signal, 0, cancel=True)), signal)
+
+  def test_set_buttons_allowed_at_pcm_engage(self):
+    """An ICBM tap right after stock ACC engages passes: the PCM rising edge sets controls_allowed."""
+    self._mads_apply(False)
+    self.safety.set_controls_allowed(False)
+    self._rx(self._pcm_status_msg(False))
+    self.assertFalse(self._tx(self._set_button_msg("CcAslButtnSetIncPress", 0)))
+    self._rx(self._pcm_status_msg(True))
+    for signal in ("CcAslButtnSetIncPress", "CcAslButtnSetDecPress"):
+      self.assertTrue(self._tx(self._set_button_msg(signal, 0)), signal)
+    self._rx(self._pcm_status_msg(False))
+    for signal in ("CcAslButtnSetIncPress", "CcAslButtnSetDecPress"):
+      self.assertFalse(self._tx(self._set_button_msg(signal, 0)), f"{signal} after disengage")
+
   def test_resume_gate_unchanged_with_mads_off(self):
     """With MADS off, controls_allowed_lateral is permanently false, so this reads byte-for-byte as
     it did before madsresume2pnw on every car including the Tesla."""

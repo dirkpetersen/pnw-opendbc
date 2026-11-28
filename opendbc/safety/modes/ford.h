@@ -625,6 +625,19 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     // driver's own previous set). With MADS off, controls_allowed_lateral is permanently false and
     // this reads exactly as it did before.
     violation |= ((msg->data[3] >> 1) & 1U) && !controls_allowed && !controls_allowed_lateral;  // CcAsllButtnResPress (resume)
+    // setgate2pnw (BluePilot ford-op/opendbc 31ff6da6): with ACC on but not engaged, a Set press
+    // ENGAGES ACC, so a late ICBM tap just after a disengage could turn cruise back on. Every
+    // set/resume variant now needs controls_allowed. openpilot only ever asserts SetInc/SetDec
+    // itself; the other bits reach its frames only as copies of the driver's own button state.
+    violation |= ((msg->data[3] >> 2) & 1U) && !controls_allowed;  // CcAslButtnSetPress
+    violation |= ((msg->data[3] >> 3) & 1U) && !controls_allowed;  // CcAslButtnSetIncPress (ICBM restore)
+    violation |= ((msg->data[3] >> 5) & 1U) && !controls_allowed;  // CcAslButtnResIncPress
+    violation |= ((msg->data[3] >> 6) & 1U) && !controls_allowed;  // CcAslButtnResDecPress
+    violation |= ((msg->data[2] >> 5) & 1U) && !controls_allowed;  // CcAslButtnCnclResPress
+    // SET- takes the same authority as resume above, and no wider: gasset2pnw taps SET- with ACC off
+    // to set the speed the driver just chose with the accelerator, out of the MADS lateral-only state
+    // (carcontroller.py, latActive-gated). With MADS off, controls_allowed_lateral is always false.
+    violation |= ((msg->data[3] >> 4) & 1U) && !controls_allowed && !controls_allowed_lateral;  // CcAslButtnSetDecPress
 
     if (violation) {
       tx = false;

@@ -601,9 +601,9 @@ class CarController(CarControllerBase):
     elif resume_btn and (self.frame % CarControllerParams.BUTTONS_STEP) == 0:
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, resume=True))
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.main, CS.buttons_stock_values, resume=True))
-    # gasset2pnw: SET at the speed the driver just chose with the accelerator. Same 0x083 frame; the
-    # SET- bit is NOT panda-gated (ford.h only validates the cancel and resume bits), so this needs
-    # no panda change -- exactly as ICBM's SET+/- taps do not.
+    # gasset2pnw: SET at the speed the driver just chose with the accelerator. Same 0x083 frame;
+    # setgate2pnw: ford.h gates the SET- bit like resume (controls_allowed OR lateral authority),
+    # which this latActive-gated press out of the MADS lateral-only state satisfies.
     elif set_btn and (self.frame % CarControllerParams.BUTTONS_STEP) == 0:
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, set_dec=True))
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.main, CS.buttons_stock_values, set_dec=True))
@@ -624,7 +624,7 @@ class CarController(CarControllerBase):
         # icbmrestore2pnw: restore-only SET+ path — reachable ONLY for a brain command explicitly
         # marked dir="inc" (return to the driver's OWN latched ceiling), ceiling-clamped in
         # decide_press, human-latched by RestoreGuard, same 0x083 message the safety code already
-        # TX-allows (cancel/resume bits are the only checked signals) — no panda change.
+        # TX-allows; setgate2pnw: ford.h blocks SET+ unless controls_allowed (ICBM only taps while engaged).
         can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, set_inc=True))
         can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.main, CS.buttons_stock_values, set_inc=True))
 
