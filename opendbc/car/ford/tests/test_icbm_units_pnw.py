@@ -95,7 +95,7 @@ def _executor(unit, stock_ms, target_ms, ceiling_ms=30.0, d="dec"):
   out.cruiseState.enabled = True
   out.cruiseState.speed = stock_ms
   out.cruiseState.speedClusterUnit = unit
-  return CarController._icbm_buttons(stub, SimpleNamespace(out=out))
+  return CarController._icbm_buttons(stub, SimpleNamespace(out=out), False)
 
 
 @pytest.mark.parametrize("unit, want", [(SpeedUnit.kph, "dec"), (SpeedUnit.mph, None), (SpeedUnit.unknown, None)])
@@ -115,5 +115,5 @@ def test_the_controller_restore_guard_gets_the_step_too():
       out.cruiseState.enabled = True
       out.cruiseState.speed = stock
       out.cruiseState.speedClusterUnit = unit
-      CarController._icbm_buttons(stub, SimpleNamespace(out=out))
+      CarController._icbm_buttons(stub, SimpleNamespace(out=out), False)
     assert stub._icbm_guard.blocked is blocked, unit

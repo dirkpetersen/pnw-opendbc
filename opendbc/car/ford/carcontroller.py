@@ -95,6 +95,12 @@ def apply_creep_compensation(accel: float, v_ego: float) -> float:
 REGEN_CFG_PATH = "/data/pnw/regen.json"
 _REGEN_DEFAULTS = {"coast_bias": 0.15, "coast_hi": 0.0}   # coast_bias=0.0 disables it; band = (MIN_GAS, 0]
 
+# setgate2pnw: the driver's set/resume buttons on Steering_Data_FD1 (CnclRes is the Lightning's resume rocker).
+# While any is held openpilot sends no AUTOMATIC press: its frame carries that bit as 0, and the car could read
+# the driver's hold, interleaved with those frames, as several taps. Cancel is never held back.
+DRIVER_CC_BUTTONS = ("CcAslButtnSetPress", "CcAslButtnSetIncPress", "CcAslButtnSetDecPress", "CcAslButtnResIncPress",
+                     "CcAslButtnResDecPress", "CcAslButtnCnclResPress", "CcAsllButtnResPress")
+
 
 def _load_regen_config() -> dict:
   cfg = dict(_REGEN_DEFAULTS)
@@ -285,6 +291,7 @@ class CarController(CarControllerBase):
     self._resume_press = None
     self._resume_get_fail = 0
     self._resume_lat_block = 0     # consecutive frames a SET offer was held back by latActive
+    self._cc_held_block = 0        # setgate2pnw: consecutive frames an automatic press was held back by a driver button
     # lightning-extra2pnw: re-arm Pro Power Onboard once per ignition. Constructed unconditionally
     # (it is inert on any truck that never reports the state) and never allowed to raise into the
     # control path -- see the call site.
@@ -330,7 +337,13 @@ class CarController(CarControllerBase):
         carlog.exception("madsresume2pnw: ResumePress import/construction FAILED -- auto-resume executor is INERT")
         self._resume_enabled = False
 
-  def _resume_button(self, CS, lat_active: bool) -> bool:
+  def _note_cc_held(self, what: str) -> None:
+    """setgate2pnw (Rule 2): an automatic press held back by the driver's own button is logged, rate-limited."""
+    self._cc_held_block += 1
+    if self._cc_held_block == 1 or self._cc_held_block % 500 == 0:
+      carlog.warning(f"setgate2pnw: {what} held back -- the driver holds a cruise set/resume button (frames: {self._cc_held_block})")
+
+  def _resume_button(self, CS, lat_active: bool, cc_held: bool) -> bool:
     """madsresume2pnw: poll MadsResumeTarget at 4 Hz, gate it against the real car state at 100 Hz,
     and assert RESUME for exactly one press per offer. Returns True on the frames the button should
     be asserted. NEVER raises into the control path.
@@ -356,10 +369,14 @@ class CarController(CarControllerBase):
         if self._resume_get_fail == 1 or self._resume_get_fail % 1000 == 0:
           carlog.exception(f"madsresume2pnw: MadsResumeTarget read FAILING ({self._resume_get_fail} consecutive) -- auto-resume executor is blind")
     # MONOTONIC, matching the clock the brain stamps `ts` with -- see RESUME_STALE_LIMIT_S.
+    # setgate2pnw: a held driver cruise button counts as a driver override, folded in AHEAD of the eid latch:
+    # before the press it keeps the offer for after the release; mid-press it aborts it, as a pedal touch does.
     ok = decide_resume(self._resume_cmd, time.monotonic(),
                        bool(CS.out.cruiseState.enabled), bool(CS.out.cruiseState.available),
-                       bool(CS.out.gasPressed or CS.out.brakePressed),
+                       bool(CS.out.gasPressed or CS.out.brakePressed or cc_held),
                        float(CS.out.cruiseState.speed))
+    if cc_held and self._resume_cmd is not None:
+      self._note_cc_held("auto RESUME/SET offer")
     # The SET path's latActive check is folded in HERE, ahead of the eid latch, never applied to its
     # result (Fable review 2026-09-07 round 3, finding D -- reproduced). ResumePress latches
     # `_used_eid` on the first frame it returns True, one press per eid ever. Checking latActive
@@ -407,7 +424,7 @@ class CarController(CarControllerBase):
       pass
     return None
 
-  def _icbm_buttons(self, CS) -> str | None:
+  def _icbm_buttons(self, CS, cc_held: bool) -> str | None:
     """Poll both brains' targets at ~4 Hz, arbitrate, run the executor at 100 Hz. Returns 'dec'/'inc'/None."""
     import time
     from opendbc.car.ford.icbm_pnw import STEP_KPH_MS, STEP_MS, arbitrate, decide_press
@@ -420,7 +437,9 @@ class CarController(CarControllerBase):
         self._sa_cmd = self._parse_button_cmd(self._icbm_params.get("SpeedAdjustTarget"))
       except Exception:
         self._sa_cmd = None
-    driver_override = bool(CS.out.gasPressed or CS.out.brakePressed)
+    # setgate2pnw: a held driver cruise button stands ICBM down like a pedal. No press is counted: the
+    # governor aborts or never starts, and decide_press re-reads the set speed after the release.
+    driver_override = bool(CS.out.gasPressed or CS.out.brakePressed or cc_held)
     now = time.time()
     stock_set = float(CS.out.cruiseState.speed)
     # units2pnw: stock_set is true m/s (carstate converts by the cluster unit), but one tap moves it by ONE cluster
@@ -434,6 +453,8 @@ class CarController(CarControllerBase):
     cmd = arbitrate([self._icbm_cmd, self._sa_cmd], now, self._last_dec_ts)
     if cmd is not None and getattr(cmd, "dir", "dec") == "dec":
       self._last_dec_ts = now
+    if cc_held and cmd is not None:
+      self._note_cc_held("ICBM/speed-adjust SET tap")
     intent = decide_press(stock_set, cmd, now,
                           bool(CS.out.cruiseState.enabled), driver_override, step)
     # restore2pnw-hardening (cross-brain dec-interlude fix): the guard's veto latch must survive a
@@ -568,6 +589,9 @@ class CarController(CarControllerBase):
     # decide_resume requires cruise OFF -- but the branch below is ordered ahead of them anyway.
     resume_btn = False
     set_btn = False
+    cc_held = any(CS.buttons_stock_values[s] for s in DRIVER_CC_BUTTONS)
+    if not cc_held:
+      self._cc_held_block = 0
     if self._resume_enabled:
       try:
         # gasset2pnw: same one-shot latch, two different buttons. "res" hands back the driver's
@@ -577,7 +601,7 @@ class CarController(CarControllerBase):
         # speed DOWN, never up. The SET latActive gate lives inside _resume_button, ahead of the eid
         # latch -- see there for what that check is and is not worth.
         from opendbc.car.ford.icbm_pnw import SET_DIR
-        if self._resume_button(CS, bool(CC.latActive)):
+        if self._resume_button(CS, bool(CC.latActive), cc_held):
           if self._resume_cmd is not None and self._resume_cmd.mode == SET_DIR:
             set_btn = True
           else:
@@ -587,10 +611,12 @@ class CarController(CarControllerBase):
         resume_btn = False
         set_btn = False
 
+    if CC.cruiseControl.resume and cc_held and not CC.cruiseControl.cancel:
+      self._note_cc_held("openpilot RESUME")
     if CC.cruiseControl.cancel:
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, cancel=True))
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.main, CS.buttons_stock_values, cancel=True))
-    elif CC.cruiseControl.resume and (self.frame % CarControllerParams.BUTTONS_STEP) == 0:
+    elif CC.cruiseControl.resume and not cc_held and (self.frame % CarControllerParams.BUTTONS_STEP) == 0:
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, resume=True))
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.main, CS.buttons_stock_values, resume=True))
     # madsresume2pnw: openpilot taps RESUME once, on the driver's behalf, to give back the speed
@@ -615,7 +641,7 @@ class CarController(CarControllerBase):
     # only, never with op-long, never engages/resumes ACC — full envelope in icbm_pnw.py). Sent at
     # the SCCM 10 Hz cadence pattern to camera+main like cancel/resume above.
     elif self._icbm_enabled:
-      btn = self._icbm_buttons(CS)
+      btn = self._icbm_buttons(CS, cc_held)
       if btn == "dec" and (self.frame % CarControllerParams.BUTTONS_STEP) == 0:
         # Caps stay DEC-ONLY (see icbm_pnw.py)
         can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, set_dec=True))
