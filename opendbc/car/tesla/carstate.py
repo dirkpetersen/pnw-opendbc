@@ -1,6 +1,7 @@
 import copy
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, structs, create_button_events
+from opendbc.car.battstatus_pnw import TESLA_FIELDS, BattStatus
 from opendbc.car.carlog import carlog
 from opendbc.car.holdoff_pnw import HoldOffGate
 from opendbc.car.common.conversions import Conversions as CV
@@ -128,6 +129,13 @@ def frame_fresh(cp, name: str) -> bool:
   return cp.message_states[cp.dbc.name_to_msg[name].address].valid(cp._last_update_nanos, False)
 
 
+def _bms_msgs(dbc_name: str) -> list:
+  """chargelog2pnw: the BattStatus messages this DBC has, with nan frequency (CANParser raises on an unknown name)."""
+  from opendbc.can.parser import DBC as _DBC
+  known = _DBC(dbc_name).name_to_msg
+  return [(m, float("nan")) for m in sorted({f[0] for f in TESLA_FIELDS.values()}) if m in known]
+
+
 class CarState(CarStateBase):
   def __init__(self, CP):
     super().__init__(CP)
@@ -168,6 +176,7 @@ class CarState(CarStateBase):
     self.eps_log_gate = HoldOffGate(EPS_LOG_HOLDOFF_FRAMES, initial=False)  # teslastalk2b: log hold-off (not the verdict)
     self.eps_log_frame = 0
     self.eac_status_raw = None   # teslastalk2pnw: EPAS_eacStatus / eacErrorCode as last read, for the log record
+    self.batt = BattStatus(TESLA_FIELDS)  # chargelog2pnw: BMS SoC + lifetime kWh counters -> /dev/shm BattStatus
     self.eac_error_raw = None
     # teslastalk2pnw: written by CarController.update every frame ("openpilot is commanding lateral WITHOUT being
     # fully engaged"); the carstate side cannot see carControl, and the detector needs to know it is the
@@ -457,6 +466,8 @@ class CarState(CarStateBase):
     # Messages needed by carcontroller
     self.das_control = copy.copy(cp_ap_pt.vl["DAS_control"])
 
+    self.batt.update(cp_pt)   # chargelog2pnw: telemetry only, never raises
+
     return ret
 
   @staticmethod
@@ -465,7 +476,9 @@ class CarState(CarStateBase):
       return {
         Bus.party: CANParser(DBC[CP.carFingerprint][Bus.party], [], CANBUS.party),
         Bus.ap_party: CANParser(DBC[CP.carFingerprint][Bus.party], [], CANBUS.autopilot_party),
-        Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CANBUS.powertrain),
+        # chargelog2pnw: the BMS energy frames, nan frequency = NOT alive-checked (telemetry must never make the car
+        # undriveable). Only where the pt DBC has them (tesla_powertrain: HW2/HW3); elsewhere BattStatus turns off, logged.
+        Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], _bms_msgs(DBC[CP.carFingerprint][Bus.pt]), CANBUS.powertrain),
         Bus.ap_pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CANBUS.autopilot_powertrain),
         # bsm2pnw: explicitly subscribe AutopilotStatus (0x399, blind-spot) on the HW3 Raven so its
         # absence trips can_valid (CAN error) instead of silently reading as "no blindspot". freq=0

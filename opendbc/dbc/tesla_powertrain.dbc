@@ -132,6 +132,18 @@ BO_ 703 DAS_control: 8 GTW
  SG_ DAS_controlCounter : 53|3@1+ (1,0) [0|0] "" DI,PM,APS
  SG_ DAS_controlChecksum : 56|8@1+ (1,0) [0|0] "" DI,PM,APS
 
+BO_ 770 BMS_socStatus: 8 XXX
+ SG_ BMS_socMin : 0|10@1+ (0.1,0) [0|102.3] "%" XXX
+ SG_ BMS_socUI : 10|10@1+ (0.1,0) [0|102.3] "%" XXX
+
+BO_ 898 BMS_energyStatus: 8 XXX
+ SG_ BMS_nominalFullPackEnergy : 0|11@1+ (0.1,0) [0|204.7] "kWh" XXX
+ SG_ BMS_nominalEnergyRemaining : 11|11@1+ (0.1,0) [0|204.7] "kWh" XXX
+
+BO_ 978 BMS_kwhCounter: 8 XXX
+ SG_ BMS_kwhChargeTotal : 0|32@1+ (0.001,0) [0|4294967.295] "kWh" XXX
+ SG_ BMS_kwhDischargeTotal : 32|32@1+ (0.001,0) [0|4294967.295] "kWh" XXX
+
 VAL_ 262 DI_torqueDriver -4096 "SNA" ;
 VAL_ 262 DI_torqueMotor -4096 "SNA" ;
 VAL_ 262 DI_soptState 7 "SOPT_TEST_SNA" 4 "SOPT_TEST_NOT_RUN" 3 "SOPT_TEST_PASSED" 2 "SOPT_TEST_FAILED" 1 "SOPT_TEST_IN_PROGRESS" 0 "SOPT_PRE_TEST" ;
