@@ -190,3 +190,21 @@ class TestWiredIntoCarState:
     CI = CarInterface(CarInterface.get_params("TESLA_MODEL_S_HW3", gen_empty_fingerprint(), [], False, False, False))
     cap = self.run(monkeypatch, CI, CI.CS.batt, TESLA_PARK, CANBUS.powertrain)
     assert cap.puts and cap.puts[-1][1]["chgKwh"] == 32567.306 and cap.puts[-1][1]["socPct"] == 45.5
+
+
+class TestOnlyWithTheCapability:
+  """A car whose decode was never checked builds no publisher; the ces_events record then says "unsupported"."""
+
+  def cs(self, fp, can_fp=None):
+    CarInterface = interfaces[fp]
+    return CarInterface(CarInterface.get_params(fp, can_fp or gen_empty_fingerprint(), [], False, False, False)).CS
+
+  def test_the_two_cars_build_it(self):
+    fp = gen_empty_fingerprint()
+    fp[0][0x5A] = 8
+    assert self.cs("FORD_F_150_LIGHTNING_MK1", fp)._batt is not None
+    assert self.cs("TESLA_MODEL_S_HW3").batt is not None
+
+  def test_a_non_legacy_tesla_and_another_ford_do_not(self):
+    assert self.cs("TESLA_MODEL_3").batt is None
+    assert self.cs("FORD_BRONCO_SPORT_MK1")._batt is None

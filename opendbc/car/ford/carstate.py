@@ -8,6 +8,7 @@ from opendbc.car.ford.everdrive_pnw import ENERGY_MSGS, EverDrive   # everdrive2
 from opendbc.car.battstatus_pnw import FORD_FIELDS, BattStatus   # chargelog2pnw: SoC for the ces_events Park record
 from opendbc.car.carlog import carlog
 from opendbc.car.interfaces import CarStateBase
+from opendbc.car.pnw_vehicle import PnwVehicle
 
 ButtonType = structs.CarState.ButtonEvent.Type
 GearShifter = structs.CarState.GearShifter
@@ -80,7 +81,7 @@ class CarState(CarStateBase):
     self._everdrive = EverDrive()
     # chargelog2pnw: pack SoC (0x24C, registered with ENERGY_MSGS) -> /dev/shm BattStatus ~1 Hz, WITH or without
     # an EverDrive (EverDriveStatus is absent whenever 0x2A7 is quiet). See battstatus_pnw.py.
-    self._batt = BattStatus(FORD_FIELDS)
+    self._batt = BattStatus(FORD_FIELDS) if PnwVehicle(CP).battery_status else None
 
     # truckdecode2pnw: Rule 2 bookkeeping for the cluster-unit decode (see _cluster_unit).
     self._unit_start_nanos: int | None = None
@@ -225,7 +226,8 @@ class CarState(CarStateBase):
     # everdrive2pnw: last, alongside the other two /dev/shm telemetry publishers, and AFTER every
     # ret.* field is populated so ret.vEgo is the final filtered speed rather than a partial state.
     self._everdrive.update(cp, ret.vEgo)
-    self._batt.update(cp)
+    if self._batt is not None:
+      self._batt.update(cp)
     return ret
 
   def _gear_from_can(self, cp) -> structs.CarState.GearShifter:

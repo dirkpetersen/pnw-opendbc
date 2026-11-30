@@ -75,6 +75,10 @@ class PnwVehicle:
     # times at standstill. (Fable review 2026-09-07, must-fix 1.)
     self.pro_power_onboard: bool = fp == "FORD_F_150_LIGHTNING_MK1"
 
+    # chargelog2pnw: carstate publishes BattStatus (battstatus_pnw.py). Only where the decode was checked against real
+    # rlogs. The Tesla is the legacy (Raven) carstate path; mirrors selfdrive/controls/lib/pnw_vehicle.py.
+    self.battery_status: bool = fp in ("FORD_F_150_LIGHTNING_MK1", "TESLA_MODEL_S_HW3")
+
     # human-turn reset (fordlat_pnw.HumanTurnHold): flush commanded curvature during a sustained
     # manual turn so release ramps from ~0 (kills the post-override other-lane lurch)
     self.ht_reset: bool = fp == "FORD_F_150_LIGHTNING_MK1"

@@ -176,7 +176,9 @@ class CarState(CarStateBase):
     self.eps_log_gate = HoldOffGate(EPS_LOG_HOLDOFF_FRAMES, initial=False)  # teslastalk2b: log hold-off (not the verdict)
     self.eps_log_frame = 0
     self.eac_status_raw = None   # teslastalk2pnw: EPAS_eacStatus / eacErrorCode as last read, for the log record
-    self.batt = BattStatus(TESLA_FIELDS)  # chargelog2pnw: BMS SoC + lifetime kWh counters -> /dev/shm BattStatus
+    # chargelog2pnw: BMS SoC + lifetime kWh counters -> /dev/shm BattStatus. Only with the capability (HW3, the legacy
+    # update path that reads the powertrain bus); elsewhere nothing is built and the ces_events record says "unsupported".
+    self.batt = BattStatus(TESLA_FIELDS) if self.pnw.battery_status else None
     self.eac_error_raw = None
     # teslastalk2pnw: written by CarController.update every frame ("openpilot is commanding lateral WITHOUT being
     # fully engaged"); the carstate side cannot see carControl, and the detector needs to know it is the
@@ -466,7 +468,8 @@ class CarState(CarStateBase):
     # Messages needed by carcontroller
     self.das_control = copy.copy(cp_ap_pt.vl["DAS_control"])
 
-    self.batt.update(cp_pt)   # chargelog2pnw: telemetry only, never raises
+    if self.batt is not None:
+      self.batt.update(cp_pt)   # chargelog2pnw: telemetry only, never raises
 
     return ret
 
