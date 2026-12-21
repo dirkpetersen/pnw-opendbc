@@ -1,0 +1,219 @@
+"""cardbc2pnw: BluePilot / commaai Ford ports of 2026-12-20.
+
+  espactive2pnw   espActive from ABS (commaai 1df34867) or stability-control braking (ford-op 934bd32e)
+  clusterstock2pnw  the cluster repeats the camera's TJA / LKA state while openpilot is not steering (ford-op ceafafde)
+  tjapress2pnw    the TJA-off press is held 10 frames, only while engaged, never with openpilot longitudinal (ceafafde)
+  clusterspeed2pnw  vEgoCluster = ABS speed x the cluster's own calibration (ford-op 08c61db6)
+  pacinggas2pnw   the LongitudinalExt pacing gas cap never goes below 0 on a downhill (ford-op 287e58bd)
+"""
+import importlib.util
+from types import SimpleNamespace
+
+import pytest
+
+from opendbc.can import CANPacker
+from opendbc.car import DT_CTRL, Bus, gen_empty_fingerprint, structs
+from opendbc.car.can_definitions import CanData
+from opendbc.car.car_helpers import interfaces
+from opendbc.car.ford import fordcan, fordcan_pnw
+from opendbc.car.ford.longitudinal_ext_pnw import LongitudinalExt
+from opendbc.car.ford.values import CAR, CarControllerParams, FordFlags
+
+LIGHTNING = CAR.FORD_F_150_LIGHTNING_MK1
+DBC = "ford_lincoln_base_pt"
+CAN = fordcan.CanBus(None, {0: {1: 8}})
+HAVE_CEREAL = importlib.util.find_spec("cereal") is not None
+
+
+def _interface(alpha_long=False):
+  CarInterface = interfaces[LIGHTNING]
+  CP = CarInterface.get_params(LIGHTNING, gen_empty_fingerprint(), [], alpha_long, False, False)
+  return CarInterface(CP)
+
+
+# ---------------------------------------------------------------- espactive2pnw
+
+@pytest.mark.parametrize("abs_on,stab_on,expected", [(0, 0, False), (1, 0, True), (0, 1, True), (1, 1, True)])
+def test_esp_active_from_abs_or_stability_braking(abs_on, stab_on, expected):
+  ci = _interface()
+  packer = CANPacker(DBC)
+  ci.update([(0, [])])
+  addr, dat, bus = packer.make_can_msg("DesiredTorqBrk", 0, {"AbsActv_B_Actl": abs_on, "StabCtlBrkActv_B_Actl": stab_on})
+  cs = ci.update([(10_000_000, [CanData(addr, dat, bus)])])
+  assert cs.espActive is expected
+
+
+# ---------------------------------------------------------------- clusterspeed2pnw
+
+def _speed_frames(packer, kph, calibration):
+  frames = [packer.make_can_msg("BrakeSysFeatures", 0, {"Veh_V_ActlBrk": kph})]
+  if calibration is not None:
+    frames.append(packer.make_can_msg("Cluster_Info_3_FD1", 0, calibration))
+  return [CanData(a, d, b) for a, d, b in frames]
+
+
+@pytest.mark.parametrize("kph,expected_kph", [(100.0, 100.0 * 1.005 + 1.0), (40.0, 40.0 * 1.005 + 1.0), (0.0, 0.0)])
+def test_cluster_speed_uses_cluster_calibration(kph, expected_kph):
+  ci = _interface()
+  packer = CANPacker(DBC)
+  ci.update([(0, [])])
+  cal = {"DISPLAY_SPEED_SCALING": 100.5, "DISPLAY_SPEED_OFFSET": 1.0}  # what the Lightning sends (two rlogs)
+  cs = None
+  for i in range(1, 4):
+    cs = ci.update([(i * 10_000_000, _speed_frames(packer, kph, cal))])
+  assert cs.vEgoRaw == pytest.approx(kph / 3.6, abs=0.01)
+  assert cs.vEgoCluster == pytest.approx(expected_kph / 3.6, abs=0.01)
+
+
+def test_cluster_speed_without_calibration_is_v_ego():
+  ci = _interface()
+  packer = CANPacker(DBC)
+  ci.update([(0, [])])
+  for i in range(1, 4):
+    cs = ci.update([(i * 10_000_000, _speed_frames(packer, 100.0, None))])
+  assert cs.vEgoCluster == cs.vEgo
+  # registered as optional (nan): a Ford without it stays driveable
+  assert any(m.name == "Cluster_Info_3_FD1" and m.ignore_alive for m in ci.can_parsers[Bus.pt].message_states.values())
+
+
+# ---------------------------------------------------------------- clusterstock2pnw
+
+class _Packer:
+  """Returns the values instead of bytes, so the test reads what each signal was set to."""
+  def make_can_msg(self, name, bus, values):
+    return name, bus, values
+
+
+def _hud(**kw):
+  hud = SimpleNamespace(leftLaneDepart=False, rightLaneDepart=False, leftLaneVisible=True, rightLaneVisible=True,
+                        leadVisible=False, leadDistanceBars=2)
+  hud.__dict__.update(kw)
+  return hud
+
+
+def _cp(op_long=False):
+  return SimpleNamespace(flags=FordFlags.CANFD, openpilotLongitudinalControl=op_long)
+
+
+ACC_STOCK = {s: 0 for s in ["HaDsply_No_Cs", "HaDsply_No_Cnt", "AccStopStat_D_Dsply", "AccTrgDist2_D_Dsply",
+                            "AccStopRes_B_Dsply", "TjaWarn_D_Rq", "TjaMsgTxt_D_Dsply", "IaccLamp_D_Rq", "AccMsgTxt_D2_Rq",
+                            "FcwDeny_B_Dsply", "FcwMemStat_B_Actl", "AccTGap_B_Dsply", "CadsAlignIncplt_B_Actl",
+                            "AccFllwMde_B_Dsply", "CadsRadrBlck_B_Actl", "CmbbPostEvnt_B_Dsply", "AccStopMde_B_Dsply",
+                            "FcwMemSens_D_Actl", "FcwMsgTxt_D_Rq", "AccWarn_D_Dsply", "FcwVisblWarn_B_Rq",
+                            "FcwAudioWarn_B_Rq", "AccTGap_D_Dsply", "AccMemEnbl_B_RqDrv", "FdaMem_B_Stat"]}
+LKAS_STOCK = {s: 0 for s in ["FeatConfigIpmaActl", "FeatNoIpmaActl", "PersIndexIpma_D_Actl", "AhbcRampingV_D_Rq",
+                             "LaDenyStats_B_Dsply", "CamraDefog_B_Req", "CamraStats_D_Dsply", "DasAlrtLvl_D_Dsply",
+                             "DasStats_D_Dsply", "DasWarn_D_Dsply", "AhbHiBeam_D_Rq", "Passthru_63", "Passthru_48"]}
+
+
+@pytest.mark.parametrize("main_on", [True, False])
+@pytest.mark.parametrize("cam_tja", [0, 1, 5])
+def test_acc_ui_repeats_camera_tja_when_not_steering(main_on, cam_tja):
+  stock = dict(ACC_STOCK, Tja_D_Stat=cam_tja, TjaWarn_D_Rq=3, TjaMsgTxt_D_Dsply=4)
+  hud = _hud(leftLaneDepart=True)  # openpilot's own warning must not replace the camera's status
+  _, _, v = fordcan.create_acc_ui_msg(_Packer(), CAN, _cp(), main_on, False, False, False,
+                                      False, hud, stock)
+  assert v["Tja_D_Stat"] == cam_tja
+  _, _, v = fordcan_pnw.create_acc_ui_msg(_Packer(), CAN, _cp(), main_on, False, False, False,
+                                          hud, stock, True, False, False, 0, 0)
+  assert (v["Tja_D_Stat"], v["TjaWarn_D_Rq"], v["TjaMsgTxt_D_Dsply"]) == (cam_tja, 3, 4)
+
+
+def test_acc_ui_engaged_unchanged():
+  stock = dict(ACC_STOCK, Tja_D_Stat=0)
+  _, _, v = fordcan.create_acc_ui_msg(_Packer(), CAN, _cp(), True, True, False, False,
+                                      False, _hud(), stock)
+  assert v["Tja_D_Stat"] == 7  # BlueCruise blue display on CAN FD
+  _, _, v = fordcan_pnw.create_acc_ui_msg(_Packer(), CAN, _cp(), True, True, False, False,
+                                          _hud(), dict(stock, TjaWarn_D_Rq=3), True, False, False, 1, 2)
+  assert (v["Tja_D_Stat"], v["TjaWarn_D_Rq"], v["TjaMsgTxt_D_Dsply"]) == (7, 1, 2)
+
+
+@pytest.mark.parametrize("main_on", [True, False])
+def test_lkas_ui_repeats_camera_when_not_steering(main_on):
+  stock = dict(LKAS_STOCK, LaActvStats_D_Dsply=30, LaHandsOff_D_Dsply=2)
+  _, _, v = fordcan.create_lkas_ui_msg(_Packer(), CAN, main_on, False, True,
+                                       _hud(rightLaneDepart=True), stock)
+  assert (v["LaActvStats_D_Dsply"], v["LaHandsOff_D_Dsply"]) == (30, 2)
+
+
+def test_lkas_ui_engaged_unchanged():
+  stock = dict(LKAS_STOCK, LaActvStats_D_Dsply=30, LaHandsOff_D_Dsply=2)
+  _, _, v = fordcan.create_lkas_ui_msg(_Packer(), CAN, True, True, True, _hud(), stock)
+  assert (v["LaActvStats_D_Dsply"], v["LaHandsOff_D_Dsply"]) == (6, 1)  # both lines visible, steer alert
+
+
+# ---------------------------------------------------------------- tjapress2pnw
+
+def _tja_press_frames(monkeypatch, enabled, alpha_long=False, frames=330):
+  if not HAVE_CEREAL:
+    pytest.skip("cereal not on PYTHONPATH: run from the pnw-pilot venv")
+  ci = _interface(alpha_long)
+  ci.update([])
+  ci.CS.out.vEgo = 20.0
+  ci.CS.out.canValid = True
+  ci.CS.acc_tja_status_stock_values = dict(ci.CS.acc_tja_status_stock_values, Tja_D_Stat=1)  # stock TJA on
+  pressed = []
+  real = fordcan.create_button_msg
+
+  def spy(packer, bus, stock_values, **kw):
+    if kw.get("tja_toggle"):
+      pressed.append(ci.CC.frame)
+    return real(packer, bus, stock_values, **kw)
+  monkeypatch.setattr(fordcan, "create_button_msg", spy)
+  cc = structs.CarControl()
+  cc.enabled = enabled
+  cc.latActive = enabled
+  cc = cc.as_reader()
+  t = 0
+  for _ in range(frames):
+    ci.apply(cc, t)
+    t += int(DT_CTRL * 1e9)
+  return pressed
+
+
+def test_tja_press_held_while_engaged(monkeypatch):
+  pressed = _tja_press_frames(monkeypatch, True)
+  # three presses of TJA_PRESS_FRAMES consecutive frames, one per TJA_PRESS_STEP
+  assert pressed == [f for f in range(330) if f % CarControllerParams.TJA_PRESS_STEP < CarControllerParams.TJA_PRESS_FRAMES]
+  assert len(pressed) == 30
+
+
+def test_tja_press_never_when_not_engaged(monkeypatch):
+  assert _tja_press_frames(monkeypatch, False) == []
+
+
+def test_tja_press_never_with_openpilot_long(monkeypatch):
+  assert _tja_press_frames(monkeypatch, True, alpha_long=True) == []
+
+
+# ---------------------------------------------------------------- pacinggas2pnw
+
+class _SM:
+  def __init__(self, lead):
+    self.valid = {'radarState': True}
+    self._rs = SimpleNamespace(leadOne=lead)
+
+  def __getitem__(self, key):
+    return self._rs
+
+
+def _pacing(pitch, op_gas):
+  ext = LongitudinalExt()
+  v = 25.0
+  lead = SimpleNamespace(status=True, dRel=50.0, vRel=0.0, vLead=v)
+  sm = _SM(lead)
+  CC = SimpleNamespace(longActive=True)
+  CS = SimpleNamespace(out=SimpleNamespace(vEgo=v, gasPressed=False, brakePressed=False))
+  return ext.update(CC, CS, sm, 0.3, op_gas, pitch, 55.0, False, v)
+
+
+def test_pacing_gas_not_below_zero_downhill():
+  r = _pacing(-0.5, 0.3)  # 5 % downhill: 0.2 + pitch = -0.3
+  assert r.bp_long_used
+  assert r.gas == 0.0
+  assert not r.brake_actuate
+
+
+def test_pacing_gas_cap_rises_uphill():
+  assert _pacing(0.5, 1.0).gas == pytest.approx(0.7)

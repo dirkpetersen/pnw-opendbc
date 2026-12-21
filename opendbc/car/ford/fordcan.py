@@ -171,15 +171,10 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
       status = 7  # BlueCruise blue cluster display
     else:
       status = 2  # Active
-  elif main_on:
-    if hud_control.leftLaneDepart:
-      status = 5  # ActiveWarningLeft
-    elif hud_control.rightLaneDepart:
-      status = 6  # ActiveWarningRight
-    else:
-      status = 1  # Standby
   else:
-    status = 0    # Off
+    # clusterstock2pnw: ported from ford-op/opendbc ceafafde. While openpilot is not steering, repeat the camera's own
+    # status (the panda blocks the camera's ACCDATA_3), so the cluster follows the driver's LKA/TJA setting.
+    status = stock_values["Tja_D_Stat"]
 
   values = {s: stock_values[s] for s in [
     "HaDsply_No_Cs",
@@ -263,17 +258,12 @@ def create_lkas_ui_msg(packer, CAN: CanBus, main_on: bool, enabled: bool, steer_
       lines += 20
     elif hud_control.rightLaneVisible:
       lines += 5
-  elif main_on:
-    lines = 0
   else:
-    if hud_control.leftLaneDepart:
-      lines = 3  # WarnLeft_NoRight
-    elif hud_control.rightLaneDepart:
-      lines = 15  # NoLeft_WarnRight
-    else:
-      lines = 30  # LA_Off
+    # clusterstock2pnw: ported from ford-op/opendbc ceafafde. The panda blocks the camera's IPMA_Data: while openpilot
+    # is not steering, repeat its lane status so the cluster follows the LKA button.
+    lines = stock_values["LaActvStats_D_Dsply"]
 
-  hands_on_wheel_dsply = 1 if steer_alert else 0
+  hands_on_wheel_dsply = (1 if steer_alert else 0) if enabled else stock_values["LaHandsOff_D_Dsply"]
 
   values = {s: stock_values[s] for s in [
     "FeatConfigIpmaActl",

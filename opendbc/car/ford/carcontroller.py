@@ -635,7 +635,11 @@ class CarController(CarControllerBase):
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.main, CS.buttons_stock_values, set_dec=True))
     # if stock lane centering isn't off, send a button press to toggle it off
     # the stock system checks for steering pressed, and eventually disengages cruise control
-    elif CS.acc_tja_status_stock_values["Tja_D_Stat"] != 0 and (self.frame % CarControllerParams.ACC_UI_STEP) == 0:
+    # tjapress2pnw: ported from ford-op/opendbc ceafafde. Held for TJA_PRESS_FRAMES like a real press (a single frame
+    # took the camera 26 s or more to accept), only while engaged, and never with openpilot longitudinal.
+    elif ((CC.enabled or CC.latActive) and not self.CP.openpilotLongitudinalControl
+          and CS.acc_tja_status_stock_values["Tja_D_Stat"] != 0
+          and (self.frame % CarControllerParams.TJA_PRESS_STEP) < CarControllerParams.TJA_PRESS_FRAMES):
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, tja_toggle=True))
     # icbm2pnw: steer the STOCK ACC set speed toward the brain's target via SET +/- taps (Lightning
     # only, never with op-long, never engages/resumes ACC — full envelope in icbm_pnw.py). Sent at

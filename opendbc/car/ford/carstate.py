@@ -126,10 +126,21 @@ class CarState(CarStateBase):
     ret.steerFaultTemporary = cp.vl["EPAS_INFO"]["EPAS_Failure"] == 1
     ret.steerFaultPermanent = cp.vl["EPAS_INFO"]["EPAS_Failure"] in (2, 3)
     ret.espDisabled = cp.vl["Cluster_Info1_FD1"]["DrvSlipCtlMde_D_Rq"] != 0  # 0 is default mode
+    # espactive2pnw: ported from commaai opendbc 1df34867 and ford-op/opendbc 934bd32e. The PSCM stops lane assist
+    # (LaActAvail_D_Actl -> 0) while ABS or stability-control braking is active; both are in the same 0x213 frame.
+    ret.espActive = bool(cp.vl["DesiredTorqBrk"]["AbsActv_B_Actl"]) or bool(cp.vl["DesiredTorqBrk"]["StabCtlBrkActv_B_Actl"])
 
     if self.CP.flags & FordFlags.CANFD:
       # this signal is always 0 on non-CAN FD cars
       ret.steerFaultTemporary |= cp.vl["Lane_Assist_Data3_FD1"]["LatCtlSte_D_Stat"] not in (1, 2, 3)
+      # clusterspeed2pnw: ported from ford-op/opendbc 08c61db6. The cluster shows the ABS speed times its own
+      # calibration (Cluster_Info_3_FD1, the Lightning sends 100.5 % + 1.0 km/h), so screen speed = cluster speed.
+      # Display only. Not received (or not registered): vEgoCluster stays 0 and interfaces.py uses vEgo, as before.
+      cluster = cp.ts_nanos.get("Cluster_Info_3_FD1")
+      if cluster is not None and cluster["DISPLAY_SPEED_SCALING"]:
+        c = cp.vl["Cluster_Info_3_FD1"]
+        if ret.vEgoRaw >= 0.5 * CV.KPH_TO_MS:  # stopped: 0, not the offset alone
+          ret.vEgoCluster = ret.vEgoRaw * c["DISPLAY_SPEED_SCALING"] / 100 + c["DISPLAY_SPEED_OFFSET"] * CV.KPH_TO_MS
 
     # cruise state
     is_metric = cp.vl["INSTRUMENT_PANEL"]["METRIC_UNITS"] == 1 if not self.CP.flags & FordFlags.CANFD else False
@@ -566,6 +577,9 @@ class CarState(CarStateBase):
   # fordtsr2pnw: Traffic_RecognitnData (0x3CD), the camera's traffic-sign speed limit. Same bus story as IPMA_Data2
   # (measured on src 2, relayed as src 128) and the same nan registration: a car without it must stay driveable.
   UNIT_CAM_MSGS = ("IPMA_Data2", "Traffic_RecognitnData")
+  # clusterspeed2pnw: the cluster's speed calibration (0x434, src 0: 594 frames a segment in two Lightning rlogs).
+  # nan frequency for the same reason as GPS_MSGS: a display value must not make the car undriveable.
+  CLUSTER_PT_MSGS = ("Cluster_Info_3_FD1",)
 
   @staticmethod
   def get_can_parsers(CP):
@@ -586,6 +600,7 @@ class CarState(CarStateBase):
       pt_msgs = [(m, float("nan")) for m in CarState.GPS_MSGS + CarState.PPO_MSGS + ENERGY_MSGS if m in known]
       if CP.flags & FordFlags.CANFD:
         cam_msgs = [(m, float("nan")) for m in CarState.UNIT_CAM_MSGS if m in known]
+        pt_msgs += [(m, float("nan")) for m in CarState.CLUSTER_PT_MSGS if m in known]
     except Exception:
       pt_msgs = []
       cam_msgs = []

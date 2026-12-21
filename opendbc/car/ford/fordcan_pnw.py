@@ -204,17 +204,8 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
       status = 7  # BlueCruise UI in the cluster
     else:
       status = 2  # Active
-  elif main_on:
-    if hud_control.leftLaneDepart:
-      status = 5  # ActiveWarningLeft
-    elif hud_control.rightLaneDepart:
-      status = 6  # ActiveWarningRight
-    else:
-      status = 1  # Standby
-  elif standstill:
-    status = 0  # Off
   else:
-    status = 1  # Standby
+    status = stock_values["Tja_D_Stat"]  # clusterstock2pnw (ceafafde): the camera's own status while not steering
 
   values = {s: stock_values[s] for s in [
     "HaDsply_No_Cs",
@@ -248,6 +239,8 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
     "TjaWarn_D_Rq": tja_warn,    # TJA warning (from DM state, not stock passthrough)
     "TjaMsgTxt_D_Dsply": tja_msg, # TJA text (from DM state, not stock passthrough)
   })
+  if not enabled:
+    values.update({s: stock_values[s] for s in ("TjaWarn_D_Rq", "TjaMsgTxt_D_Dsply")})  # clusterstock2pnw (ceafafde)
 
   if CP.openpilotLongitudinalControl:
     values.update({

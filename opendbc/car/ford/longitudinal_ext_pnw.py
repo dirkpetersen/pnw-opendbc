@@ -150,7 +150,9 @@ class LongitudinalExt:
           min_follow_gas = 0.0
 
       if pacing:
-        max_follow_gas = 0.2 + accel_due_to_pitch  # cap gas when pacing
+        # pacinggas2pnw: ported from ford-op/opendbc 287e58bd. On a downhill steeper than about 2 % 0.2 + pitch is
+        # below 0, and the clip below would send that negative cap as the gas request. Hold it at the floor of 0.
+        max_follow_gas = max(0.0, 0.2 + accel_due_to_pitch)  # cap gas when pacing
         min_follow_gas = 0.0
 
       if lead is None:
