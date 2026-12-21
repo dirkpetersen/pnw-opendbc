@@ -1,7 +1,8 @@
 """cardbc2pnw: BluePilot / commaai Ford ports of 2026-12-20.
 
   espactive2pnw   espActive from ABS (commaai 1df34867) or stability-control braking (ford-op 934bd32e)
-  clusterstock2pnw  the cluster repeats the camera's TJA / LKA state while openpilot is not steering (ford-op ceafafde)
+  clusterstock2pnw  while openpilot is not steering: Standby / lane lines as upstream (owner 2026-12-20), openpilot's own
+                    warnings win, the camera's TJA warning / text / hands-off fill in only when openpilot has none
   tjapress2pnw    the TJA-off press is held 10 frames, only while engaged, never with openpilot longitudinal (ceafafde)
   clusterspeed2pnw  vEgoCluster = ABS speed x the cluster's own calibration (ford-op 08c61db6)
   pacinggas2pnw   the LongitudinalExt pacing gas cap never goes below 0 on a downhill (ford-op 287e58bd)
@@ -106,17 +107,23 @@ LKAS_STOCK = {s: 0 for s in ["FeatConfigIpmaActl", "FeatNoIpmaActl", "PersIndexI
                              "DasStats_D_Dsply", "DasWarn_D_Dsply", "AhbHiBeam_D_Rq", "Passthru_63", "Passthru_48"]}
 
 
-@pytest.mark.parametrize("main_on", [True, False])
+@pytest.mark.parametrize("main_on,hud_kw,expected", [
+  (True, {}, 1),                            # Standby (owner 2026-12-20: keep today's look)
+  (True, {"leftLaneDepart": True}, 5),      # openpilot's lane departure warning
+  (True, {"rightLaneDepart": True}, 6),
+  (False, {}, 0),                           # Off
+  (False, {"leftLaneDepart": True}, 0),
+])
 @pytest.mark.parametrize("cam_tja", [0, 1, 5])
-def test_acc_ui_repeats_camera_tja_when_not_steering(main_on, cam_tja):
+def test_acc_ui_tja_status_when_not_steering(main_on, hud_kw, expected, cam_tja):
   stock = dict(ACC_STOCK, Tja_D_Stat=cam_tja, TjaWarn_D_Rq=3, TjaMsgTxt_D_Dsply=4)
-  hud = _hud(leftLaneDepart=True)  # openpilot's own warning must not replace the camera's status
+  hud = _hud(**hud_kw)
   _, _, v = fordcan.create_acc_ui_msg(_Packer(), CAN, _cp(), main_on, False, False, False,
                                       False, hud, stock)
-  assert v["Tja_D_Stat"] == cam_tja
+  assert v["Tja_D_Stat"] == expected
   _, _, v = fordcan_pnw.create_acc_ui_msg(_Packer(), CAN, _cp(), main_on, False, False, False,
                                           hud, stock, True, False, False, 0, 0)
-  assert (v["Tja_D_Stat"], v["TjaWarn_D_Rq"], v["TjaMsgTxt_D_Dsply"]) == (cam_tja, 3, 4)
+  assert (v["Tja_D_Stat"], v["TjaWarn_D_Rq"], v["TjaMsgTxt_D_Dsply"]) == (expected, 3, 4)
 
 
 @pytest.mark.parametrize("alert_type,expected", [
@@ -151,18 +158,20 @@ def test_acc_ui_engaged_unchanged():
   assert (v["Tja_D_Stat"], v["TjaWarn_D_Rq"], v["TjaMsgTxt_D_Dsply"]) == (7, 1, 2)
 
 
-@pytest.mark.parametrize("main_on", [True, False])
-def test_lkas_ui_repeats_camera_when_not_steering(main_on):
-  stock = dict(LKAS_STOCK, LaActvStats_D_Dsply=30, LaHandsOff_D_Dsply=2)
-  _, _, v = fordcan.create_lkas_ui_msg(_Packer(), CAN, main_on, False, False,
-                                       _hud(rightLaneDepart=True), stock)
-  assert (v["LaActvStats_D_Dsply"], v["LaHandsOff_D_Dsply"]) == (30, 2)
+@pytest.mark.parametrize("main_on,hud_kw,lines", [
+  (True, {}, 0), (True, {"rightLaneDepart": True}, 0),
+  (False, {}, 30), (False, {"leftLaneDepart": True}, 3), (False, {"rightLaneDepart": True}, 15),
+])
+def test_lkas_ui_lines_when_not_steering(main_on, hud_kw, lines):
+  stock = dict(LKAS_STOCK, LaActvStats_D_Dsply=21, LaHandsOff_D_Dsply=2)
+  _, _, v = fordcan.create_lkas_ui_msg(_Packer(), CAN, main_on, False, False, _hud(**hud_kw), stock)
+  assert (v["LaActvStats_D_Dsply"], v["LaHandsOff_D_Dsply"]) == (lines, 2)  # hands-off: the camera's, no alert of ours
 
 
 def test_lkas_ui_steer_alert_wins_when_not_steering():
   stock = dict(LKAS_STOCK, LaActvStats_D_Dsply=30, LaHandsOff_D_Dsply=0)
   _, _, v = fordcan.create_lkas_ui_msg(_Packer(), CAN, True, False, True, _hud(), stock)
-  assert (v["LaActvStats_D_Dsply"], v["LaHandsOff_D_Dsply"]) == (30, 1)
+  assert (v["LaActvStats_D_Dsply"], v["LaHandsOff_D_Dsply"]) == (0, 1)
 
 
 def test_lkas_ui_engaged_unchanged():

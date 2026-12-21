@@ -150,22 +150,22 @@ def tja_status_not_steering(main_on: bool, hud_control, stock_values: dict) -> i
   """clusterstock2pnw: ACCDATA_3 Tja_D_Stat while openpilot is not steering. The ONE place for this choice; both
   create_acc_ui_msg paths (here and fordcan_pnw.py) call it.
 
-  Now (ported from ford-op/opendbc ceafafde): repeat the camera's own status (the panda blocks the camera's ACCDATA_3),
-  so the cluster follows the driver's LKA/TJA setting. On the Lightning that is 0 (Off) in 99.99 % of frames.
-  Before (upstream): 5/6 for openpilot's lane departure warning, else 1 (Standby) with main on, else 0 (Off).
-  To go back, replace the return line with:
-    return (5 if hud_control.leftLaneDepart else 6 if hud_control.rightLaneDepart else 1) if main_on else 0
+  Now (owner 2026-12-20: keep today's look): upstream's 5/6 for openpilot's lane departure warning, else 1 (Standby)
+  with main on, else 0 (Off).
+  The other choice (ford-op/opendbc ceafafde) repeats the camera's own status, which on the Lightning is 0 (Off) in
+  99.99 % of frames. To use it, replace the return line with:
+    return int(stock_values["Tja_D_Stat"])
   """
-  return int(stock_values["Tja_D_Stat"])
+  return (5 if hud_control.leftLaneDepart else 6 if hud_control.rightLaneDepart else 1) if main_on else 0
 
 
 def lkas_lines_not_steering(main_on: bool, hud_control, stock_values: dict) -> int:
   """clusterstock2pnw: IPMA_Data LaActvStats_D_Dsply while openpilot is not steering; the twin of
-  tja_status_not_steering, same choice. Now: the camera's own lane status (the panda blocks the camera's IPMA_Data).
-  To go back to upstream (0 with main on, else 3/15 for openpilot's lane departure warning, else 30 LA_Off):
-    return 0 if main_on else (3 if hud_control.leftLaneDepart else 15 if hud_control.rightLaneDepart else 30)
+  tja_status_not_steering, same choice. Now (owner 2026-12-20): upstream's 0 with main on, else 3/15 for openpilot's
+  lane departure warning, else 30 (LA_Off). The other choice (ceafafde), the camera's own lane status:
+    return int(stock_values["LaActvStats_D_Dsply"])
   """
-  return int(stock_values["LaActvStats_D_Dsply"])
+  return 0 if main_on else (3 if hud_control.leftLaneDepart else 15 if hud_control.rightLaneDepart else 30)
 
 
 def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw_alert: bool, standstill: bool,
