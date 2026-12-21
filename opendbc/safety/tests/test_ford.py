@@ -1150,6 +1150,18 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
     self._rx(self._lc_status_msg(1))
     self.assertTrue(self._cam_lka_forwarded())
 
+  def test_lka_stale_status_survives_timer_wrap(self):
+    """Once stale, the status stays stale: the uint32 us timer wraps after ~71.6 min, and the old status time
+    must not read as fresh again (Carbon round 2, finding 5)."""
+    if not self.LKA_FWD:
+      self.skipTest("needs CAN FD and bit 0x2000")
+    self.safety.set_timer(1000000)
+    self._rx(self._lc_status_msg(1))
+    self.safety.set_timer(2000000)
+    self.assertFalse(self._cam_lka_forwarded())
+    self.safety.set_timer(1000000 + 100000)  # the timer wrapped around into the old window
+    self.assertFalse(self._cam_lka_forwarded())
+
   def test_lka_own_frame_holds_camera(self):
     """openpilot's own frame shuts the camera's out for FORD_LKA_HOLD_FRAMES camera frames."""
     if not self.LKA_FWD:

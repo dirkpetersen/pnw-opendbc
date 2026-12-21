@@ -7,6 +7,8 @@ The panda side (one sender at a time) is pinned in opendbc/safety/tests/test_for
 """
 from unittest import mock
 
+import pytest
+
 from opendbc.can import CANPacker
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.car_helpers import interfaces
@@ -80,7 +82,6 @@ def test_lightning_toggle_off_always_sends_lka():
   """Toggle OFF (bit clear): openpilot always sends its own 0x3CA, as before lkafwd2pnw; the panda blocks the camera's."""
   ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1, toggle=False)
   ci.CS.pscm_lc_state = 1
-  ci.CS.lka_fwd_seen = True
   sent, _ = _lka_frames(ci, False, 60)
   assert len(sent) == 20
 
@@ -88,20 +89,24 @@ def test_lightning_toggle_off_always_sends_lka():
 def test_lightning_not_steering_idle_pscm_sends_no_lka():
   ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1)
   ci.CS.pscm_lc_state = 1  # Available
-  ci.CS.lka_fwd_seen = True  # the panda forwards the camera's frame
+  ci.CS.lka_fwd_missing = False  # the panda forwards the camera's frame, or the camera is not up yet
   sent, _ = _lka_frames(ci, False, 3 * LKA_FWD_CHECK_FRAMES)
   assert sent == [], "openpilot's 0x3CA would collide with the camera's forwarded frame"
 
 
 def test_lightning_falls_back_when_panda_does_not_forward():
-  """Old panda firmware (camera 0x3CA statically blocked): no 0x3CA echo on bus 0, so after 1 s openpilot
-  sends its own frame again, for the rest of the drive (Fable finding 3)."""
+  """Old panda firmware (camera 0x3CA statically blocked): the camera sends 0x3CA but none is echoed on bus 0, so
+  after 1 s openpilot sends its own frame again, for the rest of the drive (Fable finding 3). The 1 s counts only
+  frames with the camera's frame missing, not time since openpilot stopped steering (Carbon round 2, finding 2)."""
   ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1)
   ci.CS.pscm_lc_state = 1
-  ci.CS.lka_fwd_seen = False
-  sent, now = _lka_frames(ci, False, LKA_FWD_CHECK_FRAMES + 1)
+  ci.CS.lka_fwd_missing = False  # camera still booting: nothing to forward, no fallback
+  sent, now = _lka_frames(ci, False, 3 * LKA_FWD_CHECK_FRAMES)
+  assert sent == []
+  ci.CS.lka_fwd_missing = True
+  sent, now = _lka_frames(ci, False, LKA_FWD_CHECK_FRAMES + 1, now)
   assert sent == [LKA_FWD_CHECK_FRAMES], sent  # at once in the frame the check fails
-  ci.CS.lka_fwd_seen = True  # latched: an echo of our own frame proves nothing about forwarding
+  ci.CS.lka_fwd_missing = False  # latched: an echo of our own frame proves nothing about forwarding
   sent, _ = _lka_frames(ci, False, 60, now)
   assert len(sent) >= 19
 
@@ -126,20 +131,41 @@ def test_lightning_status_unknown_until_received_and_when_stale():
   assert ci.CS.pscm_lc_state is None, "stale status must read as unknown"
   _feed(ci, packer, 1_200_000_000, [status])
   assert ci.CS.pscm_lc_state == 2
+  # bus 0 goes quiet but CAN batches keep coming (camera bus only): the status must still go stale
+  cam = packer.make_can_msg("IPMA_Data2", 2, {})
+  _feed(ci, packer, 1_400_000_000, [cam])
+  assert ci.CS.pscm_lc_state is None, "a quiet bus 0 must not freeze the status age"
 
 
-def test_lightning_forward_seen_from_bus0_echo():
+def test_lightning_status_missing_logged_after_grace_only():
+  """No error in the normal startup gap before the first 33 Hz status; one error if it is still missing after 2 s."""
+  from opendbc.car.ford import carstate
   ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1)
-  assert not ci.CS.lka_fwd_seen  # nothing echoed yet
+  packer = CANPacker("ford_lincoln_base_pt")
+  other = packer.make_can_msg("EngVehicleSpThrottle", 0, {})
+  with mock.patch.object(carstate.carlog, "error") as err:
+    for t in range(1, 200):  # 1.99 s of 100 Hz batches without the status
+      _feed(ci, packer, 1_000_000_000 + t * 10_000_000, [other])
+    assert err.call_count == 0
+    for t in range(200, 260):
+      _feed(ci, packer, 1_000_000_000 + t * 10_000_000, [other])
+    assert err.call_count == 1 and "never received" in err.call_args[0][1]
+
+
+def test_lightning_forward_missing_needs_the_camera_frame_and_no_echo():
+  ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1)
+  assert not ci.CS.lka_fwd_missing
   packer = CANPacker("ford_lincoln_base_pt")
   addr, dat, _ = packer.make_can_msg("Lane_Assist_Data1", 0, {})
   other = packer.make_can_msg("EngVehicleSpThrottle", 0, {})
-  _feed(ci, packer, 1_000_000_000, [(addr, dat, 128)])
-  assert ci.CS.lka_fwd_seen
-  _feed(ci, packer, 1_500_000_001, [other])
-  assert not ci.CS.lka_fwd_seen
-  _feed(ci, packer, 1_600_000_000, [(addr, dat, 2)])  # the camera's frame on bus 2 is not a forward
-  assert not ci.CS.lka_fwd_seen
+  _feed(ci, packer, 1_000_000_000, [other])
+  assert not ci.CS.lka_fwd_missing  # camera not up yet: nothing to forward
+  _feed(ci, packer, 1_100_000_000, [(addr, dat, 2), (addr, dat, 128)])
+  assert not ci.CS.lka_fwd_missing  # camera's frame and its forward on bus 0
+  _feed(ci, packer, 1_610_000_000, [(addr, dat, 2)])
+  assert ci.CS.lka_fwd_missing  # camera sends, the last forward is 510 ms old
+  _feed(ci, packer, 2_200_000_000, [other])
+  assert not ci.CS.lka_fwd_missing  # camera dropped out too: not a forwarding failure
 
 
 def test_lightning_pscm_engaged_keeps_lka():
@@ -166,11 +192,12 @@ def test_can_ford_always_sends_lka():
   assert len(sent) == 20  # 33 Hz, as before lkafwd2pnw
 
 
-def test_angle_mode_lka_frame_is_fresh_and_ahead_of_the_steering_frame():
+@pytest.mark.parametrize("toggle", [False, True])
+def test_angle_mode_lka_frame_is_fresh_and_ahead_of_the_steering_frame(toggle):
   """Carbon finding 2: in angle mode the 0x3CA carries the angle-mode bit (byte 4 bit 0, ford.h) the panda uses to
   judge the 0x3D6 behind it. It must be built from THIS frame's lateral update, also on frame 0, and sent first."""
   from opendbc.car.ford.lateral_angle_pnw import LateralAngleExt
-  ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1)
+  ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1, toggle)
   ci.CC._latext = None  # angle mode owns lateral (as carcontroller __init__ does when FordAngleLateral is on)
   ci.CC._latext_angle = LateralAngleExt(ci.CP)
   ci.CS.pscm_lc_state = 2
@@ -184,3 +211,25 @@ def test_angle_mode_lka_frame_is_fresh_and_ahead_of_the_steering_frame():
       assert can_sends[addrs.index(LKA_ADDR)][1][4] & 1, f"frame {i}: stale angle-mode bit ahead of an angle-mode 0x3D6"
       checked += 1
   assert checked >= 2  # frames 0 and 15 (LKA_STEP 3 and STEER_STEP 5 align)
+
+
+def test_angle_mode_toggle_on_every_steering_frame_has_a_fresh_lka_frame():
+  """Carbon round 2, finding 3: with the toggle ON, every 0x3D6 in angle mode has a fresh 0x3CA ahead of it in the
+  same frame (the panda drops the angle bit on a 0x3CA sent without authority), at 40 Hz with gaps of at most 30 ms."""
+  from opendbc.car.ford.lateral_angle_pnw import LateralAngleExt
+  ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1, toggle=True)
+  ci.CC._latext = None
+  ci.CC._latext_angle = LateralAngleExt(ci.CP)
+  ci.CS.pscm_lc_state = 2
+  now, lka, steer = 0, [], 0
+  for i in range(100):
+    _, can_sends = ci.apply(_cc(True), now)
+    now += int(DT_CTRL * 1e9)
+    addrs = [m[0] for m in can_sends]
+    if 0x3D6 in addrs:
+      steer += 1
+      assert LKA_ADDR in addrs and addrs.index(LKA_ADDR) < addrs.index(0x3D6), f"frame {i}"
+    if LKA_ADDR in addrs:
+      lka.append(i)
+  assert steer == 20 and len(lka) == 40
+  assert max(b - a for a, b in zip(lka, lka[1:], strict=False)) <= 3

@@ -34,7 +34,9 @@ class CarState(CarStateBase):
     super().__init__(CP)
     self.pscm_lc_state = None  # lkafwd2pnw: set in update()
     self._pscm_lc_state_unknown_logged = False
-    self.lka_fwd_seen = True  # lkafwd2pnw: a Lane_Assist_Data1 left the panda on bus 0 in the last 0.5 s
+    # lkafwd2pnw: the camera sends Lane_Assist_Data1 (bus 2) but none left the panda on bus 0 (its echo, bus 128)
+    self.lka_fwd_missing = False
+    self._pscm_lc_wait_start_nanos: int | None = None
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
     if CP.transmissionType == TransmissionType.automatic:
       self.shifter_values = can_define.dv["PowertrainData_10"]["TrnRng_D_Rq"]
@@ -99,17 +101,29 @@ class CarState(CarStateBase):
     self._sign_err = 0
 
   PSCM_LC_STATUS_MAX_AGE_NS = 150_000_000  # lkafwd2pnw: 5 frames of the 33 Hz status, as the panda (ford.h)
+  PSCM_LC_MISSING_LOG_S = 2.0  # lkafwd2pnw: startup grace before "never received" is an error
   LKA_ECHO_MAX_AGE_NS = 500_000_000  # lkafwd2pnw: Lane_Assist_Data1 is 33 Hz
+
+  @staticmethod
+  def _age_ok(cp, msg: str, sig: str, max_age_ns: int) -> bool:
+    """Received, and not older than max_age_ns on the parser's own clock (_last_update_nanos advances with every
+    CAN batch, also while this bus is quiet; last_nonempty_nanos would freeze and keep a dead message 'fresh')."""
+    ts = cp.ts_nanos[msg][sig]
+    return ts != 0 and (cp._last_update_nanos - ts) <= max_age_ns
 
   def _read_pscm_lc_state(self, cp) -> int | None:
     """lkafwd2pnw: LatCtlSte_D_Stat, or None while it was never received or is stale. The parser returns
     0 for a never-received signal, which must not read as a real status (ts_nanos stays 0 until parsed)."""
-    ts = cp.ts_nanos["Lane_Assist_Data3_FD1"]["LatCtlSte_D_Stat"]
-    fresh = ts != 0 and (cp.last_nonempty_nanos - ts) <= self.PSCM_LC_STATUS_MAX_AGE_NS
-    if not fresh:
-      if not self._pscm_lc_state_unknown_logged:
-        carlog.error("lkafwd2pnw: PSCM status Lane_Assist_Data3_FD1 %s: own Lane_Assist_Data1 sent, camera's blocked",
-                     "never received" if ts == 0 else "stale")
+    if not self._age_ok(cp, "Lane_Assist_Data3_FD1", "LatCtlSte_D_Stat", self.PSCM_LC_STATUS_MAX_AGE_NS):
+      never = cp.ts_nanos["Lane_Assist_Data3_FD1"]["LatCtlSte_D_Stat"] == 0
+      now = cp._last_update_nanos
+      if self._pscm_lc_wait_start_nanos is None and now != 0:
+        self._pscm_lc_wait_start_nanos = now
+      waited = 0.0 if self._pscm_lc_wait_start_nanos is None else (now - self._pscm_lc_wait_start_nanos) / 1e9
+      # a stale status is an error at once (33 Hz, largest measured gap 59 ms); never received only after the grace
+      if not self._pscm_lc_state_unknown_logged and (not never or waited >= self.PSCM_LC_MISSING_LOG_S):
+        carlog.error("lkafwd2pnw: PSCM status Lane_Assist_Data3_FD1 %s: status unknown, own Lane_Assist_Data1 is sent",
+                     f"never received in {waited:.1f} s" if never else "stale")
         self._pscm_lc_state_unknown_logged = True
       return None
     if self._pscm_lc_state_unknown_logged:
@@ -169,9 +183,11 @@ class CarState(CarStateBase):
           ret.vEgoCluster = ret.vEgoRaw * c["DISPLAY_SPEED_SCALING"] / 100 + c["DISPLAY_SPEED_OFFSET"] * CV.KPH_TO_MS
       self.pscm_lc_state = self._read_pscm_lc_state(cp)
       # lkafwd2pnw: the panda echoes every frame it puts on bus 0 (src 128), the camera's forwarded
-      # Lane_Assist_Data1 included. carcontroller.py falls back to its own frame when none is seen.
-      lka_ts = can_parsers[Bus.loopback].ts_nanos["Lane_Assist_Data1"]["LkaActvStats_D2_Req"]
-      self.lka_fwd_seen = lka_ts != 0 and (cp.last_nonempty_nanos - lka_ts) <= self.LKA_ECHO_MAX_AGE_NS
+      # Lane_Assist_Data1 included. Missing = the camera sends one (bus 2) and the panda puts none on bus 0;
+      # a camera that is not up yet is not a forwarding failure. carcontroller.py falls back to its own frame.
+      cam_lka = self._age_ok(can_parsers[Bus.cam], "Lane_Assist_Data1", "LkaActvStats_D2_Req", self.LKA_ECHO_MAX_AGE_NS)
+      echo_lka = self._age_ok(can_parsers[Bus.loopback], "Lane_Assist_Data1", "LkaActvStats_D2_Req", self.LKA_ECHO_MAX_AGE_NS)
+      self.lka_fwd_missing = cam_lka and not echo_lka
 
     # cruise state
     is_metric = cp.vl["INSTRUMENT_PANEL"]["METRIC_UNITS"] == 1 if not self.CP.flags & FordFlags.CANFD else False
@@ -635,6 +651,8 @@ class CarState(CarStateBase):
     except Exception:
       pt_msgs = []
       cam_msgs = []
+    if CP.flags & FordFlags.CANFD:
+      cam_msgs.append(("Lane_Assist_Data1", float("nan")))  # lkafwd2pnw: the camera's own frame (bus 2), not alive-checked
     return {
       Bus.pt: CANParser(dbc_name, pt_msgs, CanBus(CP).main),
       Bus.cam: CANParser(dbc_name, cam_msgs, CanBus(CP).camera),

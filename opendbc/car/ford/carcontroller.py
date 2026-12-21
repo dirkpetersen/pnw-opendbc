@@ -136,7 +136,7 @@ def _regen_gas_bias(gas: float, cfg: dict) -> float:
 
 
 LKA_LC_ENGAGED = (2, 3)  # lkafwd2pnw: LatCtlSte_D_Stat ContLatControlInProgress, RampOut
-LKA_FWD_CHECK_FRAMES = 100  # lkafwd2pnw: 1 s at 100 Hz; the panda forwards within ~0.25 s of own frame off
+LKA_FWD_CHECK_FRAMES = 100  # lkafwd2pnw: 1 s at 100 Hz of camera frames on bus 2 with none forwarded to bus 0
 
 
 def own_lka_frame_wanted(lat_active: bool, lc_state: int | None) -> bool:
@@ -161,7 +161,7 @@ class CarController(CarControllerBase):
     self._regen_cfg = _load_regen_config()   # fordregen2pnw Fix B: EV regen-bite gas compensation
     self.lkas_enabled_last = False
     self._lka_sending = False  # lkafwd2pnw: openpilot sent its own Lane_Assist_Data1 last frame
-    self._lka_off_frames = 0  # lkafwd2pnw: frames since openpilot stopped its own Lane_Assist_Data1
+    self._lka_fwd_missing_frames = 0  # lkafwd2pnw: frames own frame off, camera's sent, none forwarded
     self._lka_fwd_fallback = False  # lkafwd2pnw: latched when the panda did not forward the camera's
     # lkafwd2pnw: the same safety-param bit the panda got, so host and panda always agree. Clear = toggle OFF:
     # openpilot always sends its own Lane_Assist_Data1 and the panda blocks the camera's, as before.
@@ -843,12 +843,12 @@ class CarController(CarControllerBase):
     # (LKA_STEP=33Hz does not align with STEER_STEP=20Hz).
     lka_wanted = (not self._lka_camera_allowed or self._lka_fwd_fallback or
                   own_lka_frame_wanted(CC.latActive, CS.pscm_lc_state))
-    self._lka_off_frames = 0 if lka_wanted else self._lka_off_frames + 1
-    if self._lka_off_frames > LKA_FWD_CHECK_FRAMES and not CS.lka_fwd_seen:
+    self._lka_fwd_missing_frames = self._lka_fwd_missing_frames + 1 if (not lka_wanted and CS.lka_fwd_missing) else 0
+    if self._lka_fwd_missing_frames > LKA_FWD_CHECK_FRAMES:
       # The panda does not forward the camera's frame (old firmware, failed flash): the PSCM would get
       # no Lane_Assist_Data1 at all. Send openpilot's own again, as before lkafwd2pnw, for this drive.
       carlog.error("lkafwd2pnw: panda does not forward the camera Lane_Assist_Data1 (%.1f s, old panda firmware?): "
-                   + "sending own frame for the rest of this drive", self._lka_off_frames * DT_CTRL)
+                   + "sending own frame for the rest of this drive", self._lka_fwd_missing_frames * DT_CTRL)
       self._lka_fwd_fallback = True
       lka_wanted = True
     lka_starting = lka_wanted and not self._lka_sending
@@ -856,7 +856,15 @@ class CarController(CarControllerBase):
       carlog.info("lkafwd2pnw: own Lane_Assist_Data1 %s (latActive=%s, PSCM LatCtlSte_D_Stat=%s)",
                   "on" if lka_wanted else "off, camera's is forwarded", CC.latActive, CS.pscm_lc_state)
     self._lka_sending = lka_wanted
-    if lka_wanted and ((self.frame % CarControllerParams.LKA_STEP) == 0 or lka_starting):
+    if self._latext_angle is not None and self._lka_camera_allowed:
+      # lkafwd2pnw (Carbon round 2, finding 3): the panda re-reads the angle-mode bit from every 0x3CA and drops it on
+      # one sent without authority, so in angle mode every steering frame gets a fresh 0x3CA ahead of it: frames
+      # 0 and 3 of each STEER_STEP (5) = 40 Hz, gaps 20/30 ms, instead of 33 Hz. Only with the toggle ON: the
+      # default (toggle OFF) schedule is unchanged until the owner decides.
+      lka_due = (self.frame % CarControllerParams.STEER_STEP) in (0, 3)
+    else:
+      lka_due = (self.frame % CarControllerParams.LKA_STEP) == 0
+    if lka_wanted and (lka_due or lka_starting):
       if self._latext_angle is not None:
         # angle2pnw-faithful2: tell ford.h whether angle mode is engaged, out-of-band from
         # LMC/LMC2, packed into Lane_Assist_Data1's unused bits (see fordcan_pnw.create_lka_msg).

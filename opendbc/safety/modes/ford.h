@@ -518,6 +518,9 @@ static bool ford_fwd_hook(int bus_num, int addr) {
   if ((bus_num == (int)FORD_CAM_BUS) && (addr == (int)FORD_Lane_Assist_Data1)) {
     bool lc_status_fresh = ford_lc_status_seen &&
                            (safety_get_ts_elapsed(microsecond_timer_get(), ford_lc_status_ts) <= FORD_LC_STATUS_MAX_AGE_US);
+    if (!lc_status_fresh) {
+      ford_lc_status_seen = false;  // stale stays stale: a uint32 us timer wrap (~71.6 min) must not make it fresh again
+    }
     block_msg = !ford_lka_fwd_available || !lc_status_fresh || ford_lc_held || (ford_lka_hold_frames > 0U);
     if (ford_lka_hold_frames > 0U) {
       ford_lka_hold_frames--;
