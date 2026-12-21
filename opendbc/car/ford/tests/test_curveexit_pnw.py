@@ -34,8 +34,8 @@ def _ford_limits_field(name: str) -> float:
 
 
 # Worst case the gate must cover, measured on route 00000322--40000d276d (rlog seg 27/31/32 at 100 Hz, qlogs of all 36
-# segments) and derived from carcontroller's send order (test_lmc2_is_judged_against_the_previous_steer_frames_shadow).
-SHADOW_AGE_S = 0.15         # 50 ms (one steer step) + up to 20 ms speed-sample staleness + host/USB latency, with margin
+# segments) and derived from carcontroller's send order (test_lmc2_is_judged_against_this_steer_frames_shadow).
+SHADOW_AGE_S = 0.15         # 50 ms (one steer step, the pre-lkafwd2pnw age, kept as margin) + up to 20 ms speed-sample staleness + latency
 SPEED_SPIKE = 0.53          # m/s, largest single-sample step of Veh_V_ActlBrk seen near 7-13 m/s
 A_MAX_OBSERVED = 2.6        # m/s2, largest aEgo seen near the gate in those logs (4 m/s2 would need a gate of 8.87)
 
@@ -56,10 +56,11 @@ def test_gate_decisions():
   assert gate(9.01) and gate(9.3) and gate(10.0)
 
 
-def test_lmc2_is_judged_against_the_previous_steer_frames_shadow():
-  """Pins SHADOW_AGE_S's 50 ms term to the real CarController: replay its can_sends in order through the panda's latch
-  rule (Lane_Assist_Data1 bytes 5-6 latch the shadow; LateralMotionControl2 is judged against the latch) and check that
-  every LMC2 is judged against the shadow computed exactly one steer step (5 frames) earlier, never older."""
+def test_lmc2_is_judged_against_this_steer_frames_shadow():
+  """Pins the shadow age under SHADOW_AGE_S to the real CarController: replay its can_sends in order through the panda's
+  latch rule (Lane_Assist_Data1 bytes 5-6 latch the shadow; LateralMotionControl2 is judged against the latch) and check
+  that every LMC2 is judged against the shadow of its own frame (lkafwd2pnw: a fresh 0x3CA ahead of every LMC2; it was
+  one steer step, 5 frames, before). SHADOW_AGE_S keeps that old 50 ms as margin."""
   from opendbc.car import DT_CTRL, structs
   from opendbc.car.ford.lateral_angle_pnw import LateralAngleExt
   CI = interfaces[FORD.FORD_F_150_LIGHTNING_MK1]
@@ -89,7 +90,7 @@ def test_lmc2_is_judged_against_the_previous_steer_frames_shadow():
       elif addr == 0x3D6 and latched is not None and latched in shadow_frame:
         ages.append(frame - shadow_frame[latched])
   assert len(ages) > 15, ages
-  assert max(ages) == CarControllerParams.STEER_STEP, ages
+  assert max(ages) == 0, ages
 
 
 def _ext():

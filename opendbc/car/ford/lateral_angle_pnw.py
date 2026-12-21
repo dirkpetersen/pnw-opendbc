@@ -184,9 +184,10 @@ _EXIT_EPISODE_MAX_S = 3.0    # s; 22:39's whole exit correction (plan crosses si
 # What the panda checks: ford.h ford_shadow_curvature_error_check judges the shadow (bp_kappa_cmd) only while its
 # latest Veh_V_ActlBrk sample (the signal vEgoRaw is decoded from) is ABOVE FORD_LIMITS .angle_error_min_speed = 10.0
 # m/s, against measured curvature +- max_angle_error 100 CAN units = 0.002 1/m (= CURVATURE_ERROR, so the tolerance
-# is not widened). Which shadow it judges: carcontroller appends LMC2 BEFORE Lane_Assist_Data1, and LKA (every 3rd
-# frame) always falls in the 5 frames since the previous steer frame, so LMC2 at frame F is judged against the shadow
-# computed at frame F-5: 50 ms old, plus up to 20 ms of 50 Hz speed-sample staleness and host/USB latency. With
+# is not widened). Which shadow it judges: since lkafwd2pnw (2026-12-20) carcontroller sends a Lane_Assist_Data1 built
+# in the same frame AHEAD of every angle-mode LMC2, so LMC2 at frame F is judged against the shadow of frame F (0 ms;
+# before that it was frame F-5, 50 ms). The 0.15 s below keeps the old 50 ms term as margin, plus up to 20 ms of 50 Hz
+# speed-sample staleness and host/USB latency. With
 # _SHADOW_AGE_S = 0.15 s, the largest single-sample spike of Veh_V_ActlBrk in our logs (0.53 m/s, route
 # 00000322--40000d276d) and a truck acceleration of 4 m/s2, the gate would have to be 10.0 - (0.53 + 4 * 0.15) = 8.87
 # m/s. At the largest acceleration seen in those logs (2.6 m/s2) it is 9.08. Neither allows un-clipping the 9.0-9.5

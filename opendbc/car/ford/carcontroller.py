@@ -856,11 +856,10 @@ class CarController(CarControllerBase):
       carlog.info("lkafwd2pnw: own Lane_Assist_Data1 %s (latActive=%s, PSCM LatCtlSte_D_Stat=%s)",
                   "on" if lka_wanted else "off, camera's is forwarded", CC.latActive, CS.pscm_lc_state)
     self._lka_sending = lka_wanted
-    if self._latext_angle is not None and self._lka_camera_allowed:
-      # lkafwd2pnw (Carbon round 2, finding 3): the panda re-reads the angle-mode bit from every 0x3CA and drops it on
-      # one sent without authority, so in angle mode every steering frame gets a fresh 0x3CA ahead of it: frames
-      # 0 and 3 of each STEER_STEP (5) = 40 Hz, gaps 20/30 ms, instead of 33 Hz. Only with the toggle ON: the
-      # default (toggle OFF) schedule is unchanged until the owner decides.
+    if self._latext_angle is not None:
+      # lkafwd2pnw (Carbon round 2, finding 3; owner 2026-12-20: toggle ON and OFF): the panda re-reads the angle-mode
+      # bit from every 0x3CA and drops it on one sent without authority, so in angle mode every steering frame gets a
+      # fresh 0x3CA ahead of it: frames 0 and 3 of each STEER_STEP (5) = 40 Hz, gaps 20/30 ms, instead of 33 Hz.
       lka_due = (self.frame % CarControllerParams.STEER_STEP) in (0, 3)
     else:
       lka_due = (self.frame % CarControllerParams.LKA_STEP) == 0

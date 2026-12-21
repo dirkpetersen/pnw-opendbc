@@ -213,11 +213,14 @@ def test_angle_mode_lka_frame_is_fresh_and_ahead_of_the_steering_frame(toggle):
   assert checked >= 2  # frames 0 and 15 (LKA_STEP 3 and STEER_STEP 5 align)
 
 
-def test_angle_mode_toggle_on_every_steering_frame_has_a_fresh_lka_frame():
-  """Carbon round 2, finding 3: with the toggle ON, every 0x3D6 in angle mode has a fresh 0x3CA ahead of it in the
-  same frame (the panda drops the angle bit on a 0x3CA sent without authority), at 40 Hz with gaps of at most 30 ms."""
+@pytest.mark.parametrize("toggle", [False, True])
+def test_angle_mode_every_steering_frame_has_a_fresh_lka_frame(toggle):
+  """Carbon round 2, finding 3 (owner 2026-12-20: toggle ON and OFF): every 0x3D6 in angle mode has a fresh 0x3CA ahead
+  of it in the same frame (the panda drops the angle bit on a 0x3CA sent without authority), at 40 Hz with gaps of at
+  most 30 ms. The panda has no rate limit on openpilot's 0x3CA (ford.h checks only its action and the angle bit) and
+  no RX check on it; the camera sends it at 33 Hz."""
   from opendbc.car.ford.lateral_angle_pnw import LateralAngleExt
-  ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1, toggle=True)
+  ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1, toggle=toggle)
   ci.CC._latext = None
   ci.CC._latext_angle = LateralAngleExt(ci.CP)
   ci.CS.pscm_lc_state = 2
@@ -233,3 +236,49 @@ def test_angle_mode_toggle_on_every_steering_frame_has_a_fresh_lka_frame():
       lka.append(i)
   assert steer == 20 and len(lka) == 40
   assert max(b - a for a, b in zip(lka, lka[1:], strict=False)) <= 3
+
+
+@pytest.mark.parametrize("toggle", [False, True])
+@pytest.mark.parametrize("race", [False, True])
+def test_angle_mode_closed_loop_panda_never_drops_the_angle_bit(toggle, race):
+  """Host frames through the real panda safety (libsafety), engaged in a curve in angle mode: no 0x3D6 is blocked.
+  race: the panda has no lateral authority for the 0x3CA frames just before a steering frame (the MADS late-brake
+  race), so it drops the angle bit there; the fresh 0x3CA ahead of the next 0x3D6 must set it again. With the old
+  33 Hz schedule 4 of 60 steering frames were blocked here (measured)."""
+  from opendbc.car.ford.lateral_angle_pnw import LateralAngleExt
+  from opendbc.safety.tests import test_ford as safety_tests
+  from opendbc.safety.tests.libsafety import libsafety_py
+  ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1, toggle=toggle)
+  ci.CC._latext = None
+  ci.CC._latext_angle = LateralAngleExt(ci.CP)
+  ci.CS.pscm_lc_state = 2
+  pt = (safety_tests.TestFordCANFDStockLkaFallbackSafety if toggle else safety_tests.TestFordCANFDStockSafety)()
+  pt.setUp()
+  assert pt.safety.get_current_safety_param() == ci.CP.safetyConfigs[-1].safetyParam
+  pt._drain_reset_latch()
+  pt.safety.set_controls_allowed(True)
+  v, curvature = 20.0, 0.004
+  ci.CS.out.vEgo = ci.CS.out.vEgoRaw = v
+  ci.CS.out.yawRate = curvature * v
+  blocked, steer, now = [], 0, 0
+  for i in range(300):
+    pt._rx(pt._speed_msg(v))
+    pt._rx(pt._yaw_rate_msg(curvature, v))
+    pt.safety.set_timer(i * 10_000)
+    cc = structs.CarControl()
+    cc.enabled = cc.latActive = True
+    cc.actuators.curvature = curvature
+    _, can_sends = ci.apply(cc.as_reader(), now)
+    now += int(DT_CTRL * 1e9)
+    for addr, dat, bus in can_sends:
+      no_authority = race and addr == LKA_ADDR and i % 50 in (8, 9)
+      if no_authority:
+        pt.safety.set_controls_allowed(False)
+      ok = pt.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
+      if no_authority:
+        pt.safety.set_controls_allowed(True)
+      if addr == 0x3D6:
+        steer += 1
+        if not ok:
+          blocked.append(i)
+  assert steer == 60 and blocked == [], blocked
