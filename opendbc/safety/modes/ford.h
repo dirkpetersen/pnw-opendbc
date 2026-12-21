@@ -467,6 +467,9 @@ static bool ford_shadow_curvature_error_check(int desired_curvature, bool steer_
 // no rate check at all, at any curvature, so pnw had the gap on EVERY Ford steering frame. Same
 // condition as upstream (an active request with lateral authority) and the same limit: 1.2x the
 // 20 Hz frame rate per MAX_RT_INTERVAL, plus one. It only ever blocks; it unlocks nothing.
+// A blocked frame still moves the rate-of-change references (desired_angle_last and the path
+// references) to its own values, as upstream steer_angle_cmd_checks_vm does on any violation
+// (lateral.h: desired_angle_last = desired_angle after the rate check): not reset on purpose.
 static bool ford_lat_ctl_rt_violation(bool steer_control_enabled) {
   bool violation = false;
   if ((controls_allowed || controls_allowed_lateral) && steer_control_enabled) {
@@ -481,19 +484,24 @@ static bool ford_lat_ctl_rt_violation(bool steer_control_enabled) {
 // the module, else the camera's (forwarded by ford_fwd_hook). Two senders of one ID on the bus
 // drive the nodes toward bus-off, and the PSCM flips state on every frame when two senders are
 // interleaved (BluePilot measured it), so the camera's frame is forwarded only when:
-//   - the car sends the PSCM's lane-centering status (CAN FD 0x3CC, an RX check), and
+//   - the car sends the PSCM's lane-centering status (CAN FD 0x3CC, an RX check) and the last one
+//     arrived less than FORD_LC_STATUS_MAX_AGE_US ago (never received or stale = blocked), and
 //   - the PSCM did not last report lane centering active or ramping out (LatCtlSte_D_Stat 2 or 3),
 //     and openpilot sent no active steering request since that report (ford_lc_held), and
 //   - openpilot sent neither its own 0x3CA nor an active steering request in the last
 //     FORD_LKA_HOLD_FRAMES camera frames (ford_lka_hold_frames).
 // The hold counts camera frames, not time: if the camera stops, the hold never runs out, so a
-// silent camera can never open a gap where both frames go out. Nothing is held at init, so the
-// camera's frame passes from the first frame (the host sends its own only while it steers or the
-// module is engaged, carcontroller.py). On CAN (no status message) the camera's frame is never
+// silent camera can never open a gap where both frames go out. All of this only with safety-param bit
+// FORD_PARAM_LKA_FALLBACK (ford_init); without it the camera's frame is always blocked. At init the camera's frame is
+// blocked until the first status arrives; after that it passes (the host sends its own only while
+// it steers, the module is engaged or the status is unknown, carcontroller.py). On CAN (no status message) the camera's frame is never
 // forwarded, as before. This changes only what the panda FORWARDS from the camera; every check on
 // what openpilot may SEND is unchanged.
 #define FORD_LKA_HOLD_FRAMES 7U  // camera frames at 33 Hz (~210 ms), well under the PSCM's 1 s receive timeout
+#define FORD_LC_STATUS_MAX_AGE_US 150000U  // 5 frames of the 33 Hz status
 static bool ford_lka_fwd_available = false;
+static bool ford_lc_status_seen = false;
+static uint32_t ford_lc_status_ts = 0U;
 static bool ford_lc_held = false;
 static uint8_t ford_lka_hold_frames = 0U;
 
@@ -508,7 +516,9 @@ static void ford_lka_hold(bool lat_active) {
 static bool ford_fwd_hook(int bus_num, int addr) {
   bool block_msg = false;
   if ((bus_num == (int)FORD_CAM_BUS) && (addr == (int)FORD_Lane_Assist_Data1)) {
-    block_msg = !ford_lka_fwd_available || ford_lc_held || (ford_lka_hold_frames > 0U);
+    bool lc_status_fresh = ford_lc_status_seen &&
+                           (safety_get_ts_elapsed(microsecond_timer_get(), ford_lc_status_ts) <= FORD_LC_STATUS_MAX_AGE_US);
+    block_msg = !ford_lka_fwd_available || !lc_status_fresh || ford_lc_held || (ford_lka_hold_frames > 0U);
     if (ford_lka_hold_frames > 0U) {
       ford_lka_hold_frames--;
     }
@@ -527,6 +537,8 @@ static void ford_rx_hook(const CANPacket_t *msg) {
     if (msg->addr == FORD_Lane_Assist_Data3_FD1) {
       unsigned int lc_state = msg->data[2] & 0x7U;
       ford_lc_held = (lc_state == 2U) || (lc_state == 3U);
+      ford_lc_status_seen = true;
+      ford_lc_status_ts = microsecond_timer_get();
     }
 
     // Update in motion state from standstill signal
@@ -1141,9 +1153,9 @@ static safety_config ford_init(uint16_t param) {
     FORD_COMMON_RX_CHECKS
   };
 
-  // lkafwd2pnw: CAN FD also requires the PSCM's lane-centering status (ford_fwd_hook). 33 Hz,
-  // measured on the Lightning (0000044b--d61c7c6182--12: 2000 frames in 60 s on bus 0)
-  static RxCheck ford_canfd_rx_checks[] = {
+  // lkafwd2pnw: with FORD_PARAM_LKA_FALLBACK on CAN FD, also the PSCM's lane-centering status
+  // (ford_fwd_hook). 33 Hz, measured on the Lightning (0000044b--d61c7c6182--12: 2000 frames in 60 s on bus 0)
+  static RxCheck ford_lka_fallback_rx_checks[] = {
     FORD_COMMON_RX_CHECKS
     {.msg = {{FORD_Lane_Assist_Data3_FD1, 0, 8, 33U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
@@ -1206,9 +1218,14 @@ static safety_config ford_init(uint16_t param) {
   // Longitudinal is the default for CAN, and optional for CAN FD w/ ALLOW_DEBUG
   ford_longitudinal = !ford_canfd || ford_longitudinal;
 
-  // lkafwd2pnw: only CAN FD reads the PSCM's lane-centering status, so only CAN FD may forward
-  // the camera's Lane_Assist_Data1. Nothing is held at init.
-  ford_lka_fwd_available = ford_canfd;
+  // lkafwd2pnw: the camera's Lane_Assist_Data1 may be forwarded only with safety-param bit
+  // FORD_PARAM_LKA_FALLBACK (driver toggle "Allow Ford lane keeping as fallback", default OFF) and only
+  // on CAN FD, which sends the PSCM's lane-centering status. Without it the camera's frame is blocked
+  // always and the 0x3CC RX check is not added: exactly the behaviour before lkafwd2pnw.
+  const uint16_t FORD_PARAM_LKA_FALLBACK = 0x2000U;  // lkafwd2pnw: pnw bit, CAN FD only (next to BluePilot's 0x4000)
+  ford_lka_fwd_available = ford_canfd && GET_FLAG(param, FORD_PARAM_LKA_FALLBACK);
+  ford_lc_status_seen = false;
+  ford_lc_status_ts = 0U;
   ford_lc_held = false;
   ford_lka_hold_frames = 0U;
 
@@ -1217,13 +1234,16 @@ static safety_config ford_init(uint16_t param) {
 
   safety_config ret;
   if (ford_canfd && ford_lane_change_ui) {
-    ret = ford_longitudinal ? BUILD_SAFETY_CFG(ford_canfd_rx_checks, FORD_CANFD_LONG_LANE_CHANGE_TX_MSGS) : \
-                              BUILD_SAFETY_CFG(ford_canfd_rx_checks, FORD_CANFD_STOCK_LANE_CHANGE_TX_MSGS);
+    ret = ford_longitudinal ? BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_LONG_LANE_CHANGE_TX_MSGS) : \
+                              BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_STOCK_LANE_CHANGE_TX_MSGS);
   } else if (ford_canfd) {
-    ret = ford_longitudinal ? BUILD_SAFETY_CFG(ford_canfd_rx_checks, FORD_CANFD_LONG_TX_MSGS) : \
-                              BUILD_SAFETY_CFG(ford_canfd_rx_checks, FORD_CANFD_STOCK_TX_MSGS);
+    ret = ford_longitudinal ? BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_LONG_TX_MSGS) : \
+                              BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_STOCK_TX_MSGS);
   } else {
     ret = BUILD_SAFETY_CFG(ford_rx_checks, FORD_LONG_TX_MSGS);
+  }
+  if (ford_lka_fwd_available) {
+    SET_RX_CHECKS(ford_lka_fallback_rx_checks, ret);
   }
   return ret;
 }

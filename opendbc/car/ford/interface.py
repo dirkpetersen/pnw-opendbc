@@ -12,6 +12,18 @@ from opendbc.car.interfaces import CarInterfaceBase
 TransmissionType = structs.CarParams.TransmissionType
 
 
+def lka_fallback_allowed() -> bool:
+  """lkafwd2pnw: the driver toggle "Allow Ford lane keeping as fallback" (AllowFordLkaFallback, default OFF).
+  Read once at car init: it becomes safety-param bit LKA_FALLBACK, so it takes effect at the next drive start.
+  A failed read keeps it OFF (today's behaviour: openpilot always sends its own Lane_Assist_Data1) and is logged."""
+  try:
+    from openpilot.common.params import Params
+    return bool(Params().get_bool("AllowFordLkaFallback"))
+  except Exception:
+    carlog.exception("lkafwd2pnw: AllowFordLkaFallback unreadable, Ford lane keeping fallback stays OFF")
+    return False
+
+
 class CarInterface(CarInterfaceBase):
   CarState = CarState
   CarController = CarController
@@ -67,6 +79,8 @@ class CarInterface(CarInterfaceBase):
 
     if ret.flags & FordFlags.CANFD:
       ret.safetyConfigs[-1].safetyParam |= FordSafetyFlags.CANFD.value
+      if lka_fallback_allowed():
+        ret.safetyConfigs[-1].safetyParam |= FordSafetyFlags.LKA_FALLBACK.value
 
       # TRON (SecOC) platforms are not supported.
       # LateralMotionControl2 (0x3d6) and ACCDATA (0x186) are 16 bytes on SecOC platforms, 8 bytes

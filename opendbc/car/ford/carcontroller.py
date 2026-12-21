@@ -7,7 +7,7 @@ from opendbc.car.carlog import carlog
 from opendbc.car.lateral import ISO_LATERAL_ACCEL, apply_std_steer_angle_limits
 from opendbc.car.ford import fordcan
 from opendbc.car.ford import fordcan_pnw  # fordsafety2pnw: BluePilot 4-signal lateral builders
-from opendbc.car.ford.values import CarControllerParams, FordFlags, CAR
+from opendbc.car.ford.values import CarControllerParams, FordFlags, FordSafetyFlags, CAR
 # lightning-extra2pnw. Aliased with a leading underscore so the 100 Hz control loop does no import
 # work per frame, and so these names cannot be confused with the cruise-button constants.
 from opendbc.car.ford.lightning_extra_pnw import (PPO_ADDR as _PPO_ADDR, PPO_RATE_HZ as _PPO_RATE_HZ,
@@ -136,6 +136,7 @@ def _regen_gas_bias(gas: float, cfg: dict) -> float:
 
 
 LKA_LC_ENGAGED = (2, 3)  # lkafwd2pnw: LatCtlSte_D_Stat ContLatControlInProgress, RampOut
+LKA_FWD_CHECK_FRAMES = 100  # lkafwd2pnw: 1 s at 100 Hz; the panda forwards within ~0.25 s of own frame off
 
 
 def own_lka_frame_wanted(lat_active: bool, lc_state: int | None) -> bool:
@@ -160,6 +161,11 @@ class CarController(CarControllerBase):
     self._regen_cfg = _load_regen_config()   # fordregen2pnw Fix B: EV regen-bite gas compensation
     self.lkas_enabled_last = False
     self._lka_sending = False  # lkafwd2pnw: openpilot sent its own Lane_Assist_Data1 last frame
+    self._lka_off_frames = 0  # lkafwd2pnw: frames since openpilot stopped its own Lane_Assist_Data1
+    self._lka_fwd_fallback = False  # lkafwd2pnw: latched when the panda did not forward the camera's
+    # lkafwd2pnw: the same safety-param bit the panda got, so host and panda always agree. Clear = toggle OFF:
+    # openpilot always sends its own Lane_Assist_Data1 and the panda blocks the camera's, as before.
+    self._lka_camera_allowed = bool(CP.safetyConfigs[-1].safetyParam & FordSafetyFlags.LKA_FALLBACK) if CP.safetyConfigs else False
     self.steer_alert_last = False
     self.lead_distance_bars_last = None
     self.distance_bar_frame = 0
@@ -672,34 +678,7 @@ class CarController(CarControllerBase):
         can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, set_inc=True))
         can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.main, CS.buttons_stock_values, set_inc=True))
 
-    # send lka msg at 33Hz
-    # lkafwd2pnw (BluePilot ford-op/opendbc d44919f3, lka_ext.py): on CAN FD openpilot sends its own
-    # Lane_Assist_Data1 only while it steers or the PSCM reports lane centering active or ramping out;
-    # otherwise the panda forwards the camera's, so Ford's own LKA and lane-departure vibration work
-    # while openpilot is not steering (ford.h ford_fwd_hook: one sender at a time, never both). On CAN
-    # (no status) it is sent always, as before. Sent AHEAD of the steering message, and at once in the
-    # frame it starts again, so the PSCM and the panda (angle-mode bit) have it before the first active
-    # steering request. self._angle_mode_engaged / self._shadow_curvature are set by the angle-mode
-    # STEER_STEP branch below and persist between ticks (LKA_STEP=33Hz does not align with STEER_STEP=20Hz).
-    lka_wanted = own_lka_frame_wanted(CC.latActive, CS.pscm_lc_state)
-    lka_starting = lka_wanted and not self._lka_sending
-    if lka_wanted != self._lka_sending:
-      carlog.info("lkafwd2pnw: own Lane_Assist_Data1 %s (latActive=%s, PSCM LatCtlSte_D_Stat=%s)",
-                  "on" if lka_wanted else "off, camera's is forwarded", CC.latActive, CS.pscm_lc_state)
-    self._lka_sending = lka_wanted
-    if lka_wanted and ((self.frame % CarControllerParams.LKA_STEP) == 0 or lka_starting):
-      if self._latext_angle is not None:
-        # angle2pnw-faithful2: tell ford.h whether angle mode is engaged, out-of-band from
-        # LMC/LMC2, packed into Lane_Assist_Data1's unused bits (see fordcan_pnw.create_lka_msg).
-        can_sends.append(fordcan_pnw.create_lka_msg(
-          self.packer, self.CAN, CC.latActive, hud_control,
-          self._angle_mode_engaged, self._shadow_curvature))
-      else:
-        # Unchanged stock call -- byte-identical output while angle mode is off (which is always,
-        # unless the driver has flipped FordAngleLateral on a Lightning; see
-        # fordcan_pnw.create_lka_msg's docstring for why the two calls are equivalent then).
-        can_sends.append(fordcan.create_lka_msg(self.packer, self.CAN))
-
+    lat_start = len(can_sends)  # lkafwd2pnw: Lane_Assist_Data1 goes in here, ahead of the steering message
     ### lateral control ###
     # send steer msg at 20Hz
     if (self.frame % CarControllerParams.STEER_STEP) == 0 and self._latext is not None:
@@ -850,6 +829,45 @@ class CarController(CarControllerBase):
         can_sends.append(fordcan.create_lat_ctl2_msg(self.packer, self.CAN, mode, 0., 0., -self.apply_curvature_last, 0., counter))
       else:
         can_sends.append(fordcan.create_lat_ctl_msg(self.packer, self.CAN, CC.latActive, 0., 0., -self.apply_curvature_last, 0.))
+
+    # send lka msg at 33Hz
+    # lkafwd2pnw (BluePilot ford-op/opendbc d44919f3, lka_ext.py): with the toggle AllowFordLkaFallback ON
+    # (safety-param bit LKA_FALLBACK, CAN FD only; else always sent, as before) openpilot sends its own
+    # Lane_Assist_Data1 only while it steers, the PSCM reports lane centering active or ramping out, or
+    # the status is unknown; otherwise the panda forwards the camera's, so Ford's own LKA and lane-departure
+    # vibration work while openpilot is not steering (ford.h ford_fwd_hook: one sender at a time, never
+    # both). On CAN (no status) it is sent always, as before. It is BUILT after the lateral block (so the
+    # angle-mode bit and shadow curvature are this frame's) but SENT AHEAD of the steering message, and at
+    # once in the frame it starts again, so the PSCM and the panda have it before the first active
+    # steering request. Between STEER_STEP frames the angle values are the last steering frame's
+    # (LKA_STEP=33Hz does not align with STEER_STEP=20Hz).
+    lka_wanted = (not self._lka_camera_allowed or self._lka_fwd_fallback or
+                  own_lka_frame_wanted(CC.latActive, CS.pscm_lc_state))
+    self._lka_off_frames = 0 if lka_wanted else self._lka_off_frames + 1
+    if self._lka_off_frames > LKA_FWD_CHECK_FRAMES and not CS.lka_fwd_seen:
+      # The panda does not forward the camera's frame (old firmware, failed flash): the PSCM would get
+      # no Lane_Assist_Data1 at all. Send openpilot's own again, as before lkafwd2pnw, for this drive.
+      carlog.error("lkafwd2pnw: panda does not forward the camera Lane_Assist_Data1 (%.1f s, old panda firmware?): "
+                   + "sending own frame for the rest of this drive", self._lka_off_frames * DT_CTRL)
+      self._lka_fwd_fallback = True
+      lka_wanted = True
+    lka_starting = lka_wanted and not self._lka_sending
+    if lka_wanted != self._lka_sending:
+      carlog.info("lkafwd2pnw: own Lane_Assist_Data1 %s (latActive=%s, PSCM LatCtlSte_D_Stat=%s)",
+                  "on" if lka_wanted else "off, camera's is forwarded", CC.latActive, CS.pscm_lc_state)
+    self._lka_sending = lka_wanted
+    if lka_wanted and ((self.frame % CarControllerParams.LKA_STEP) == 0 or lka_starting):
+      if self._latext_angle is not None:
+        # angle2pnw-faithful2: tell ford.h whether angle mode is engaged, out-of-band from
+        # LMC/LMC2, packed into Lane_Assist_Data1's unused bits (see fordcan_pnw.create_lka_msg).
+        can_sends.insert(lat_start, fordcan_pnw.create_lka_msg(
+          self.packer, self.CAN, CC.latActive, hud_control,
+          self._angle_mode_engaged, self._shadow_curvature))
+      else:
+        # Unchanged stock call -- byte-identical output while angle mode is off (which is always,
+        # unless the driver has flipped FordAngleLateral on a Lightning; see
+        # fordcan_pnw.create_lka_msg's docstring for why the two calls are equivalent then).
+        can_sends.insert(lat_start, fordcan.create_lka_msg(self.packer, self.CAN))
 
     ### longitudinal control ###
     # send acc msg at 50Hz
