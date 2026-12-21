@@ -636,8 +636,11 @@ class CarController(CarControllerBase):
     # if stock lane centering isn't off, send a button press to toggle it off
     # the stock system checks for steering pressed, and eventually disengages cruise control
     # tjapress2pnw: ported from ford-op/opendbc ceafafde. Held for TJA_PRESS_FRAMES like a real press (a single frame
-    # took the camera 26 s or more to accept), only while engaged, and never with openpilot longitudinal.
+    # took the camera 26 s or more to accept), only while engaged, and never with openpilot longitudinal. Never while
+    # the driver holds a cruise button or an ICBM SET press is in progress: create_button_msg zeroes the set/resume
+    # bits, so a 10-frame burst inside a press would split it into two presses on the camera bus.
     elif ((CC.enabled or CC.latActive) and not self.CP.openpilotLongitudinalControl
+          and not cc_held and not (self._icbm_governor is not None and self._icbm_governor.pressing)
           and CS.acc_tja_status_stock_values["Tja_D_Stat"] != 0
           and (self.frame % CarControllerParams.TJA_PRESS_STEP) < CarControllerParams.TJA_PRESS_FRAMES):
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, tja_toggle=True))

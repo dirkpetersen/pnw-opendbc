@@ -280,6 +280,11 @@ class PressGovernor:
     self._next_allowed = 0        # earliest frame a new press may start
     self._active: str | None = None
 
+  @property
+  def pressing(self) -> bool:
+    """A SET press is in progress (tjapress2pnw: the TJA-off burst must not split it)."""
+    return self._active is not None
+
   def update(self, frame: int, intent: str | None) -> str | None:
     """Returns the button to assert THIS frame ('dec') or None."""
     if self._active is not None:

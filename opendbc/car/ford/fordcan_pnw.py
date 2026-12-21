@@ -13,7 +13,7 @@ belong to its LongitudinalExt/HudExt/ICBM features, which live elsewhere in this
 not ported.
 """
 
-from opendbc.car.ford.fordcan import CanBus, calculate_lat_ctl2_checksum
+from opendbc.car.ford.fordcan import CanBus, calculate_lat_ctl2_checksum, tja_status_not_steering
 
 # angle2pnw-faithful2: shadow_curvature packing scale, matches ford.h's FORD_BP_SHADOW_CURVATURE_TO_CAN
 # decode. Verbatim from Alan Polk's bp-7.0 fordcan_ext.py (_BP_LKA_SHADOW_CURVATURE_SCALE).
@@ -205,7 +205,7 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
     else:
       status = 2  # Active
   else:
-    status = stock_values["Tja_D_Stat"]  # clusterstock2pnw (ceafafde): the camera's own status while not steering
+    status = tja_status_not_steering(main_on, hud_control, stock_values)  # clusterstock2pnw: the one place
 
   values = {s: stock_values[s] for s in [
     "HaDsply_No_Cs",
@@ -240,7 +240,10 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
     "TjaMsgTxt_D_Dsply": tja_msg, # TJA text (from DM state, not stock passthrough)
   })
   if not enabled:
-    values.update({s: stock_values[s] for s in ("TjaWarn_D_Rq", "TjaMsgTxt_D_Dsply")})  # clusterstock2pnw (ceafafde)
+    # clusterstock2pnw (ceafafde): openpilot's own message wins ("Cancelled", "Resume Control", no-entry text: these
+    # exist exactly when openpilot stops steering); the camera's value fills in only when openpilot has none.
+    values["TjaWarn_D_Rq"] = tja_warn or stock_values["TjaWarn_D_Rq"]
+    values["TjaMsgTxt_D_Dsply"] = tja_msg or stock_values["TjaMsgTxt_D_Dsply"]
 
   if CP.openpilotLongitudinalControl:
     values.update({

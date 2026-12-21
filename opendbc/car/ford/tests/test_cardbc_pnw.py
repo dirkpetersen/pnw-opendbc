@@ -119,6 +119,28 @@ def test_acc_ui_repeats_camera_tja_when_not_steering(main_on, cam_tja):
   assert (v["Tja_D_Stat"], v["TjaWarn_D_Rq"], v["TjaMsgTxt_D_Dsply"]) == (cam_tja, 3, 4)
 
 
+@pytest.mark.parametrize("alert_type,expected", [
+  ("buttonCancel/userDisable", ("warn", 1)),             # "Cancelled"
+  ("steerUnavailable/immediateDisable", ("warn", 3)),    # "Resume Control"
+  ("driverUnresponsive/immediateDisable", ("warn", 3)),
+  ("espActive/noEntry", ("msg", 1)),                     # no-entry text
+])
+@pytest.mark.parametrize("send_hands_free", [True, False])
+def test_acc_ui_openpilot_message_wins_when_not_steering(alert_type, expected, send_hands_free):
+  # the real values pnw computes from selfdriveState.alertType, exactly when openpilot stops steering
+  tja_msg, tja_warn, _ = fordcan_pnw.compute_dm_msg_values(alert_type, _hud(), send_hands_free, True)
+  assert (tja_warn if expected[0] == "warn" else tja_msg) == expected[1]
+  stock = dict(ACC_STOCK, Tja_D_Stat=0, TjaWarn_D_Rq=0, TjaMsgTxt_D_Dsply=0)  # the camera has nothing to say
+  _, _, v = fordcan_pnw.create_acc_ui_msg(_Packer(), CAN, _cp(), True, False, False, False, _hud(), stock, True, False,
+                                          False, tja_warn, tja_msg)
+  assert (v["TjaWarn_D_Rq"], v["TjaMsgTxt_D_Dsply"]) == (tja_warn, tja_msg)
+  # and over a non-zero camera value too
+  _, _, v = fordcan_pnw.create_acc_ui_msg(_Packer(), CAN, _cp(), True, False, False, False, _hud(),
+                                          dict(stock, TjaWarn_D_Rq=5, TjaMsgTxt_D_Dsply=6), True, False, False,
+                                          tja_warn, tja_msg)
+  assert (v["TjaWarn_D_Rq"], v["TjaMsgTxt_D_Dsply"]) == (tja_warn or 5, tja_msg or 6)
+
+
 def test_acc_ui_engaged_unchanged():
   stock = dict(ACC_STOCK, Tja_D_Stat=0)
   _, _, v = fordcan.create_acc_ui_msg(_Packer(), CAN, _cp(), True, True, False, False,
@@ -132,9 +154,15 @@ def test_acc_ui_engaged_unchanged():
 @pytest.mark.parametrize("main_on", [True, False])
 def test_lkas_ui_repeats_camera_when_not_steering(main_on):
   stock = dict(LKAS_STOCK, LaActvStats_D_Dsply=30, LaHandsOff_D_Dsply=2)
-  _, _, v = fordcan.create_lkas_ui_msg(_Packer(), CAN, main_on, False, True,
+  _, _, v = fordcan.create_lkas_ui_msg(_Packer(), CAN, main_on, False, False,
                                        _hud(rightLaneDepart=True), stock)
   assert (v["LaActvStats_D_Dsply"], v["LaHandsOff_D_Dsply"]) == (30, 2)
+
+
+def test_lkas_ui_steer_alert_wins_when_not_steering():
+  stock = dict(LKAS_STOCK, LaActvStats_D_Dsply=30, LaHandsOff_D_Dsply=0)
+  _, _, v = fordcan.create_lkas_ui_msg(_Packer(), CAN, True, False, True, _hud(), stock)
+  assert (v["LaActvStats_D_Dsply"], v["LaHandsOff_D_Dsply"]) == (30, 1)
 
 
 def test_lkas_ui_engaged_unchanged():
@@ -145,7 +173,7 @@ def test_lkas_ui_engaged_unchanged():
 
 # ---------------------------------------------------------------- tjapress2pnw
 
-def _tja_press_frames(monkeypatch, enabled, alpha_long=False, frames=330):
+def _tja_press_frames(monkeypatch, enabled, alpha_long=False, frames=330, driver_button=None, governor_pressing=False):
   if not HAVE_CEREAL:
     pytest.skip("cereal not on PYTHONPATH: run from the pnw-pilot venv")
   ci = _interface(alpha_long)
@@ -153,6 +181,11 @@ def _tja_press_frames(monkeypatch, enabled, alpha_long=False, frames=330):
   ci.CS.out.vEgo = 20.0
   ci.CS.out.canValid = True
   ci.CS.acc_tja_status_stock_values = dict(ci.CS.acc_tja_status_stock_values, Tja_D_Stat=1)  # stock TJA on
+  if driver_button is not None:
+    ci.CS.buttons_stock_values = dict(ci.CS.buttons_stock_values, **{driver_button: 1})
+  if governor_pressing:
+    ci.CC._icbm_enabled = False  # only the TJA gate is under test; the ICBM branch itself is not reached
+    ci.CC._icbm_governor = SimpleNamespace(pressing=True)
   pressed = []
   real = fordcan.create_button_msg
 
@@ -217,3 +250,23 @@ def test_pacing_gas_not_below_zero_downhill():
 
 def test_pacing_gas_cap_rises_uphill():
   assert _pacing(0.5, 1.0).gas == pytest.approx(0.7)
+
+
+@pytest.mark.parametrize("button", ["CcAslButtnSetIncPress", "CcAslButtnSetDecPress", "CcAsllButtnResPress"])
+def test_tja_press_never_while_driver_holds_a_cruise_button(monkeypatch, button):
+  # create_button_msg zeroes the set/resume bits: a burst would split the driver's press in two
+  assert _tja_press_frames(monkeypatch, True, driver_button=button) == []
+
+
+def test_tja_press_never_inside_an_icbm_press(monkeypatch):
+  assert _tja_press_frames(monkeypatch, True, governor_pressing=True) == []
+
+
+def test_press_governor_reports_a_press_in_progress():
+  from opendbc.car.ford.icbm_pnw import PRESS_FRAMES, PressGovernor
+  g = PressGovernor()
+  assert not g.pressing
+  assert g.update(0, "dec") == "dec" and g.pressing
+  assert g.update(PRESS_FRAMES - 1, "dec") == "dec" and g.pressing
+  g.update(PRESS_FRAMES, "dec")
+  assert not g.pressing
