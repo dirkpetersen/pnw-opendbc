@@ -49,6 +49,7 @@
 #define FORD_ACCDATA               0x186U   // TX by OP, ACC controls
 #define FORD_ACCDATA_3             0x18AU   // TX by OP, ACC/TJA user interface
 #define FORD_Lane_Assist_Data1     0x3CAU   // TX by OP, Lane Keep Assist
+#define FORD_Lane_Assist_Data3_FD1 0x3CCU   // RX from PSCM, its lane-centering status (CAN FD)
 #define FORD_LateralMotionControl  0x3D3U   // TX by OP, Lateral Control message
 #define FORD_LateralMotionControl2 0x3D6U   // TX by OP, alternate Lateral Control message
 // lightning-extra2pnw: the Pro Power Onboard HMI/button frame. TX by OP to re-arm a BODY-COMFORT
@@ -58,6 +59,7 @@
 // no checksum.
 #define FORD_PnwProPowerOnboard    0x455U   // TX by OP, Pro Power Onboard toggle (body, non-control)
 #define FORD_IPMA_Data             0x3D8U   // TX by OP, IPMA and LKAS user interface
+#define FORD_LaneChange_Disp       0x4D6U   // lanechgui2pnw: TX by OP (opt-in bit), CAN FD cluster lane-change display
 
 // CAN bus numbers.
 #define FORD_MAIN_BUS 0U
@@ -458,9 +460,75 @@ static bool ford_shadow_curvature_error_check(int desired_curvature, bool steer_
   return violation;
 }
 
+// lmcrate2pnw: the message-rate check for LateralMotionControl/LateralMotionControl2, ported in
+// spirit from BluePilot bluepilot-lateral 0562414 / ace9ed8. Upstream's curvature check carries a
+// real-time message-rate check (lateral.h, rt_curvature_rate_limit_check); BluePilot lost it at
+// curvature 0 (every angle-mode frame) and put it back. This tree's older steer_angle_cmd_checks has
+// no rate check at all, at any curvature, so pnw had the gap on EVERY Ford steering frame. Same
+// condition as upstream (an active request with lateral authority) and the same limit: 1.2x the
+// 20 Hz frame rate per MAX_RT_INTERVAL, plus one. It only ever blocks; it unlocks nothing.
+static bool ford_lat_ctl_rt_violation(bool steer_control_enabled) {
+  bool violation = false;
+  if ((controls_allowed || controls_allowed_lateral) && steer_control_enabled) {
+    violation = rt_angle_rate_limit_check(FORD_STEERING_LIMITS);
+  }
+  return violation;
+}
+
+// lkafwd2pnw: ported from BluePilot ford-op/opendbc d44919f3 (#94). Ford's own Lane Keeping Aid
+// and lane-departure vibration while openpilot is not steering. One rule: exactly one sender's
+// Lane_Assist_Data1 (0x3CA) reaches the steering module. It is openpilot's while openpilot holds
+// the module, else the camera's (forwarded by ford_fwd_hook). Two senders of one ID on the bus
+// drive the nodes toward bus-off, and the PSCM flips state on every frame when two senders are
+// interleaved (BluePilot measured it), so the camera's frame is forwarded only when:
+//   - the car sends the PSCM's lane-centering status (CAN FD 0x3CC, an RX check), and
+//   - the PSCM did not last report lane centering active or ramping out (LatCtlSte_D_Stat 2 or 3),
+//     and openpilot sent no active steering request since that report (ford_lc_held), and
+//   - openpilot sent neither its own 0x3CA nor an active steering request in the last
+//     FORD_LKA_HOLD_FRAMES camera frames (ford_lka_hold_frames).
+// The hold counts camera frames, not time: if the camera stops, the hold never runs out, so a
+// silent camera can never open a gap where both frames go out. Nothing is held at init, so the
+// camera's frame passes from the first frame (the host sends its own only while it steers or the
+// module is engaged, carcontroller.py). On CAN (no status message) the camera's frame is never
+// forwarded, as before. This changes only what the panda FORWARDS from the camera; every check on
+// what openpilot may SEND is unchanged.
+#define FORD_LKA_HOLD_FRAMES 7U  // camera frames at 33 Hz (~210 ms), well under the PSCM's 1 s receive timeout
+static bool ford_lka_fwd_available = false;
+static bool ford_lc_held = false;
+static uint8_t ford_lka_hold_frames = 0U;
+
+// openpilot's own Lane_Assist_Data1, or an active steering request let through
+static void ford_lka_hold(bool lat_active) {
+  ford_lka_hold_frames = FORD_LKA_HOLD_FRAMES;
+  if (lat_active) {
+    ford_lc_held = true;
+  }
+}
+
+static bool ford_fwd_hook(int bus_num, int addr) {
+  bool block_msg = false;
+  if ((bus_num == (int)FORD_CAM_BUS) && (addr == (int)FORD_Lane_Assist_Data1)) {
+    block_msg = !ford_lka_fwd_available || ford_lc_held || (ford_lka_hold_frames > 0U);
+    if (ford_lka_hold_frames > 0U) {
+      ford_lka_hold_frames--;
+    }
+    if (!block_msg) {
+      // The module now gets the camera's frame, not openpilot's, so openpilot's angle-mode bit
+      // read from its last own frame is stale: drop it. The next own frame sets it again.
+      ford_bp_angle_mode_engaged = false;
+    }
+  }
+  return block_msg;
+}
 
 static void ford_rx_hook(const CANPacket_t *msg) {
   if (msg->bus == FORD_MAIN_BUS) {
+    // lkafwd2pnw: the PSCM's lane-centering status. Signal: LatCtlSte_D_Stat (2 = active, 3 = ramp out)
+    if (msg->addr == FORD_Lane_Assist_Data3_FD1) {
+      unsigned int lc_state = msg->data[2] & 0x7U;
+      ford_lc_held = (lc_state == 2U) || (lc_state == 3U);
+    }
+
     // Update in motion state from standstill signal
     if (msg->addr == FORD_DesiredTorqBrk) {
       // Signal: VehStop_D_Stat
@@ -682,6 +750,11 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     } else {
       ford_bp_angle_mode_engaged = false;
     }
+
+    // lkafwd2pnw: while openpilot sends its own, the camera's is not forwarded (ford_fwd_hook)
+    if (tx) {
+      ford_lka_hold(false);
+    }
   }
 
   // Safety check for LateralMotionControl action
@@ -878,8 +951,14 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
       roc_violation = false;
     }
 
+    // lmcrate2pnw: message-rate check (see ford_lat_ctl_rt_violation). Value class, never latch-relaxable.
+    violation |= ford_lat_ctl_rt_violation(steer_control_enabled);
+
     if (violation || roc_violation) {
       tx = false;
+    }
+    if (tx && steer_control_enabled) {
+      ford_lka_hold(true);  // lkafwd2pnw: the camera's Lane_Assist_Data1 is shut out from here (ford_fwd_hook)
     }
   }
 
@@ -1026,8 +1105,14 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
       roc_violation = false;
     }
 
+    // lmcrate2pnw: message-rate check (see ford_lat_ctl_rt_violation). Value class, never latch-relaxable.
+    violation |= ford_lat_ctl_rt_violation(steer_control_enabled);
+
     if (violation || roc_violation) {
       tx = false;
+    }
+    if (tx && steer_control_enabled) {
+      ford_lka_hold(true);  // lkafwd2pnw: the camera's Lane_Assist_Data1 is shut out from here (ford_fwd_hook)
     }
     if(test) {
       FORD_SAFETY_DBG("CANFD Out - final: violation: %d\n", (int)(violation || roc_violation));
@@ -1040,24 +1125,35 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
 static safety_config ford_init(uint16_t param) {
   // warning: quality flags are not yet checked in openpilot's CAN parser,
   // this may be the cause of blocked messages
+  #define FORD_COMMON_RX_CHECKS \
+    {.msg = {{FORD_BrakeSysFeatures, 0, 8, 50U, .max_counter = 15U}, { 0 }, { 0 }}}, \
+    /* FORD_EngVehicleSpThrottle2 has a counter that either randomly skips or by 2, likely ECU bug */ \
+    /* Some hybrid models also experience a bug where this checksum mismatches for one or two frames under heavy acceleration with ACC */ \
+    /* It has been confirmed that the Bronco Sport's camera only disallows ACC for bad quality flags, not counters or checksums, so we match that */ \
+    {.msg = {{FORD_EngVehicleSpThrottle2, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}}, \
+    {.msg = {{FORD_Yaw_Data_FD1, 0, 8, 100U, .max_counter = 255U}, { 0 }, { 0 }}}, \
+    /* These messages have no counter or checksum */ \
+    {.msg = {{FORD_EngBrakeData, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+    {.msg = {{FORD_EngVehicleSpThrottle, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+    {.msg = {{FORD_DesiredTorqBrk, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+
   static RxCheck ford_rx_checks[] = {
-    {.msg = {{FORD_BrakeSysFeatures, 0, 8, 50U, .max_counter = 15U}, { 0 }, { 0 }}},
-    // FORD_EngVehicleSpThrottle2 has a counter that either randomly skips or by 2, likely ECU bug
-    // Some hybrid models also experience a bug where this checksum mismatches for one or two frames under heavy acceleration with ACC
-    // It has been confirmed that the Bronco Sport's camera only disallows ACC for bad quality flags, not counters or checksums, so we match that
-    {.msg = {{FORD_EngVehicleSpThrottle2, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},
-    {.msg = {{FORD_Yaw_Data_FD1, 0, 8, 100U, .max_counter = 255U}, { 0 }, { 0 }}},
-    // These messages have no counter or checksum
-    {.msg = {{FORD_EngBrakeData, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
-    {.msg = {{FORD_EngVehicleSpThrottle, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
-    {.msg = {{FORD_DesiredTorqBrk, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    FORD_COMMON_RX_CHECKS
+  };
+
+  // lkafwd2pnw: CAN FD also requires the PSCM's lane-centering status (ford_fwd_hook). 33 Hz,
+  // measured on the Lightning (0000044b--d61c7c6182--12: 2000 frames in 60 s on bus 0)
+  static RxCheck ford_canfd_rx_checks[] = {
+    FORD_COMMON_RX_CHECKS
+    {.msg = {{FORD_Lane_Assist_Data3_FD1, 0, 8, 33U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
 
   #define FORD_COMMON_TX_MSGS \
     {FORD_Steering_Data_FD1, 0, 8, .check_relay = false}, \
     {FORD_Steering_Data_FD1, 2, 8, .check_relay = false}, \
     {FORD_ACCDATA_3, 0, 8, .check_relay = true},          \
-    {FORD_Lane_Assist_Data1, 0, 8, .check_relay = true},  \
+    /* lkafwd2pnw: the camera's copy is forwarded or blocked by ford_fwd_hook alone */ \
+    {FORD_Lane_Assist_Data1, 0, 8, .check_relay = true, .disable_static_blocking = true},  \
     {FORD_IPMA_Data, 0, 8, .check_relay = true},          \
     {FORD_PnwProPowerOnboard, 0, 8, .check_relay = false}, \
 
@@ -1070,6 +1166,25 @@ static safety_config ford_init(uint16_t param) {
   static const CanMsg FORD_CANFD_STOCK_TX_MSGS[] = {
     FORD_COMMON_TX_MSGS
     {FORD_LateralMotionControl2, 0, 8, .check_relay = true},
+  };
+
+  // lanechgui2pnw (BluePilot ford-op/opendbc e46b94c5, #72): the same lists with the CAN FD cluster's
+  // lane-change display (0x4D6). Only with safety-param bit FORD_PARAM_LANE_CHANGE_UI: the camera's
+  // 0x4D6 is then blocked statically (check_relay) and openpilot is its ONLY sender, so the two can
+  // never collide. Without the bit nothing changes: the camera's own 0x4D6 reaches the cluster and
+  // openpilot may not send it. Display only, no actuation. No host sets the bit yet (panda side only,
+  // so the later host change needs no second reflash).
+  static const CanMsg FORD_CANFD_LONG_LANE_CHANGE_TX_MSGS[] = {
+    FORD_COMMON_TX_MSGS
+    {FORD_ACCDATA, 0, 8, .check_relay = true},
+    {FORD_LateralMotionControl2, 0, 8, .check_relay = true},
+    {FORD_LaneChange_Disp, 0, 8, .check_relay = true},
+  };
+
+  static const CanMsg FORD_CANFD_STOCK_LANE_CHANGE_TX_MSGS[] = {
+    FORD_COMMON_TX_MSGS
+    {FORD_LateralMotionControl2, 0, 8, .check_relay = true},
+    {FORD_LaneChange_Disp, 0, 8, .check_relay = true},
   };
 
   static const CanMsg FORD_LONG_TX_MSGS[] = {
@@ -1091,10 +1206,22 @@ static safety_config ford_init(uint16_t param) {
   // Longitudinal is the default for CAN, and optional for CAN FD w/ ALLOW_DEBUG
   ford_longitudinal = !ford_canfd || ford_longitudinal;
 
+  // lkafwd2pnw: only CAN FD reads the PSCM's lane-centering status, so only CAN FD may forward
+  // the camera's Lane_Assist_Data1. Nothing is held at init.
+  ford_lka_fwd_available = ford_canfd;
+  ford_lc_held = false;
+  ford_lka_hold_frames = 0U;
+
+  const uint16_t FORD_PARAM_LANE_CHANGE_UI = 0x4000U;  // lanechgui2pnw: BluePilot's bit, CAN FD only
+  const bool ford_lane_change_ui = GET_FLAG(param, FORD_PARAM_LANE_CHANGE_UI);
+
   safety_config ret;
-  if (ford_canfd) {
-    ret = ford_longitudinal ? BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_LONG_TX_MSGS) : \
-                              BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_STOCK_TX_MSGS);
+  if (ford_canfd && ford_lane_change_ui) {
+    ret = ford_longitudinal ? BUILD_SAFETY_CFG(ford_canfd_rx_checks, FORD_CANFD_LONG_LANE_CHANGE_TX_MSGS) : \
+                              BUILD_SAFETY_CFG(ford_canfd_rx_checks, FORD_CANFD_STOCK_LANE_CHANGE_TX_MSGS);
+  } else if (ford_canfd) {
+    ret = ford_longitudinal ? BUILD_SAFETY_CFG(ford_canfd_rx_checks, FORD_CANFD_LONG_TX_MSGS) : \
+                              BUILD_SAFETY_CFG(ford_canfd_rx_checks, FORD_CANFD_STOCK_TX_MSGS);
   } else {
     ret = BUILD_SAFETY_CFG(ford_rx_checks, FORD_LONG_TX_MSGS);
   }
@@ -1105,6 +1232,7 @@ const safety_hooks ford_hooks = {
   .init = ford_init,
   .rx = ford_rx_hook,
   .tx = ford_tx_hook,
+  .fwd = ford_fwd_hook,  // lkafwd2pnw
   .get_counter = ford_get_counter,
   .get_checksum = ford_get_checksum,
   .compute_checksum = ford_compute_checksum,

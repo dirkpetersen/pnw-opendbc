@@ -114,6 +114,8 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
   cnt_speed = 0
   cnt_speed_2 = 0
   cnt_yaw_rate = 0
+  lat_ctl_frame = 0
+  LATERAL_FREQUENCY = 20  # Hz, LateralMotionControl / LateralMotionControl2
 
   packer: CANPackerSafety
   safety: libsafety_py.LibSafety
@@ -604,7 +606,13 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
     return libsafety_py.make_CANPacket(addr, bus, bytes(dat))
 
   # LCA command
-  def _lat_ctl_msg(self, enabled: bool, path_offset: float, path_angle: float, curvature: float, curvature_rate: float):
+  # lmcrate2pnw: as upstream (commaai test_ford.py), each built frame moves the panda clock one 20 Hz
+  # frame on, so the message-rate check sees the real frame rate.
+  def _lat_ctl_msg(self, enabled: bool, path_offset: float, path_angle: float, curvature: float, curvature_rate: float,
+                   increment_timer: bool = True):
+    if increment_timer:
+      self.safety.set_timer(self.lat_ctl_frame * int(1e6 / self.LATERAL_FREQUENCY))
+      self.__class__.lat_ctl_frame += 1
     if self.STEER_MESSAGE == MSG_LateralMotionControl:
       values = {
         "LatCtl_D_Rq": 1 if enabled else 0,
@@ -1088,6 +1096,135 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
     self._tx(self._lka_angle_msg(True))
     self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, 0.35, 0, 0)))
 
+  # --- lkafwd2pnw: the camera's Lane_Assist_Data1 reaches the PSCM only while openpilot does not hold it ---
+
+  def _lc_status_msg(self, state: int):
+    return self.packer.make_can_msg_safety("Lane_Assist_Data3_FD1", 0, {"LatCtlSte_D_Stat": state})
+
+  def _cam_lka_forwarded(self) -> bool:
+    """One camera Lane_Assist_Data1 frame through the forward hook (it counts the hold down)."""
+    return self.safety.safety_fwd_hook(2, MSG_Lane_Assist_Data1) == 0
+
+  def _canfd(self) -> bool:
+    return self.STEER_MESSAGE == MSG_LateralMotionControl2
+
+  def test_lka_camera_never_forwarded_on_can(self):
+    """CAN Fords do not send the PSCM's lane-centering status, so the camera's frame stays blocked
+    always, as before lkafwd2pnw. A status frame on CAN is not an RX check and changes nothing."""
+    if self._canfd():
+      self.skipTest("CAN FD forwards by status")
+    for state in (1, 0, 4):
+      self._rx(self._lc_status_msg(state))
+      for _ in range(20):
+        self.assertFalse(self._cam_lka_forwarded())
+
+  def test_lka_camera_forwarded_at_init(self):
+    if not self._canfd():
+      self.skipTest("CAN FD only")
+    for _ in range(10):
+      self.assertTrue(self._cam_lka_forwarded())
+
+  def test_lka_own_frame_holds_camera(self):
+    """openpilot's own frame shuts the camera's out for FORD_LKA_HOLD_FRAMES camera frames."""
+    if not self._canfd():
+      self.skipTest("CAN FD only")
+    self.assertTrue(self._tx(self._lkas_command_msg(0)))
+    for _ in range(7):
+      self.assertFalse(self._cam_lka_forwarded())
+    self.assertTrue(self._cam_lka_forwarded())
+    # every own frame starts the hold again, so a host sending at 33 Hz keeps the camera out
+    self.assertTrue(self._tx(self._lkas_command_msg(0)))
+    self.assertFalse(self._cam_lka_forwarded())
+
+  def test_lka_refused_own_frame_does_not_hold(self):
+    """A frame the panda refuses never reaches the PSCM, so it must not shut the camera out."""
+    if not self._canfd():
+      self.skipTest("CAN FD only")
+    self.assertFalse(self._tx(self._lkas_command_msg(1)))
+    self.assertTrue(self._cam_lka_forwarded())
+
+  def test_lka_active_request_holds_until_idle_status(self):
+    """From an active steering request let through, the camera stays out until the PSCM reports
+    lane centering neither active nor ramping out, however long that takes."""
+    if not self._canfd():
+      self.skipTest("CAN FD only")
+    self._drain_reset_latch()
+    self._reset_curvature_measurement(0, 20.)
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, 0, 0, 0)))
+    for _ in range(30):
+      self.assertFalse(self._cam_lka_forwarded())
+    for state in (2, 3):
+      self._rx(self._lc_status_msg(state))
+      for _ in range(30):
+        self.assertFalse(self._cam_lka_forwarded())
+    self._rx(self._lc_status_msg(1))
+    self.assertTrue(self._cam_lka_forwarded())
+
+  def test_lka_status_engaged_holds_camera(self):
+    """The PSCM reporting lane centering active or ramping out holds the camera out by itself."""
+    if not self._canfd():
+      self.skipTest("CAN FD only")
+    for state in (2, 3):
+      self._rx(self._lc_status_msg(state))
+      self.assertFalse(self._cam_lka_forwarded())
+      self._rx(self._lc_status_msg(1))
+      self.assertTrue(self._cam_lka_forwarded())
+
+  def test_lka_refused_active_request_does_not_hold(self):
+    if not self._canfd():
+      self.skipTest("CAN FD only")
+    self.safety.set_controls_allowed(False)
+    self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0, 0, 0)))
+    self.assertTrue(self._cam_lka_forwarded())
+
+  def test_lka_forward_drops_angle_mode(self):
+    """Once the camera's frame is forwarded, openpilot's angle-mode bit (read from its own last
+    frame) is stale and must not keep the wide path_angle range open."""
+    if not self._canfd():
+      self.skipTest("CAN FD only")
+    self._drain_reset_latch()
+    self._reset_curvature_measurement(0, 5.)
+    self.safety.set_controls_allowed(True)
+    self._tx(self._lka_angle_msg(True))
+    self._tx(self._lat_ctl_msg(True, 0, 0.35, 0, 0))  # primes desired_path_angle_last (the step itself is over the ROC)
+    self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, 0.35, 0, 0)))
+    self._rx(self._lc_status_msg(1))
+    while not self._cam_lka_forwarded():
+      pass  # count the hold down
+    self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0.35, 0, 0)), "stale angle-mode bit still unlocks the wide range")
+    # openpilot's next own frame sets it again
+    self._tx(self._lka_angle_msg(True))
+    self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, 0.35, 0, 0)))
+
+  # --- lmcrate2pnw: message-rate check on every active Ford steering frame ---
+
+  def test_lat_ctl_rt_limit(self):
+    """Active steering frames faster than 1.2x 20 Hz per 250 ms are blocked, at curvature 0
+    (every angle-mode frame, BluePilot 0562414) and at any other curvature."""
+    max_rt_msgs = int(self.LATERAL_FREQUENCY * common.RT_INTERVAL / 1e6 * 1.2 + 1)
+    for curvature in (0., 2e-5):
+      self.setUp()
+      self._drain_reset_latch()
+      self._reset_curvature_measurement(curvature, 20.)
+      self.safety.set_controls_allowed(True)
+      self.safety.set_timer(0)
+      for i in range(max_rt_msgs * 2):
+        self.assertEqual(i <= max_rt_msgs, self._tx(self._lat_ctl_msg(True, 0, 0, curvature, 0, increment_timer=False)), f"{curvature=} {i=}")
+      # the window rolls at the first frame of the next interval, which still counts against the old one
+      self.safety.set_timer(common.RT_INTERVAL)
+      self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0, curvature, 0, increment_timer=False)))
+      self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, 0, curvature, 0, increment_timer=False)))
+
+  def test_lat_ctl_rt_limit_inactive_frames_not_counted(self):
+    """As upstream: only an active request with lateral authority is rate checked."""
+    self._reset_curvature_measurement(0, 20.)
+    self.safety.set_timer(0)
+    for controls_allowed, enabled in ((False, False), (True, False)):
+      self.safety.set_controls_allowed(controls_allowed)
+      for _ in range(30):
+        self.assertTrue(self._tx(self._lat_ctl_msg(enabled, 0, 0, 0, 0, increment_timer=False)))
+
   def test_path_angle_limits(self):
     """Path angle: per-frame rate-of-change limit + |0.25| rad value limit (BluePilot values)."""
     self._drain_reset_latch()
@@ -1193,14 +1330,37 @@ class TestFordCANFDStockSafety(TestFordSafetyBase):
   RELAY_MALFUNCTION_ADDRS = {0: (MSG_ACCDATA_3, MSG_Lane_Assist_Data1, MSG_LateralMotionControl2,
                                  MSG_IPMA_Data)}
 
-  FWD_BLACKLISTED_ADDRS = {2: [MSG_ACCDATA_3, MSG_Lane_Assist_Data1, MSG_LateralMotionControl2,
-                               MSG_IPMA_Data]}
+  # lkafwd2pnw: the camera's Lane_Assist_Data1 is forwarded at init (nothing held), see the test_lka_* tests
+  FWD_BLACKLISTED_ADDRS = {2: [MSG_ACCDATA_3, MSG_LateralMotionControl2, MSG_IPMA_Data]}
 
   def setUp(self):
     self.packer = CANPackerSafety("ford_lincoln_base_pt")
     self.safety = libsafety_py.libsafety
     self.safety.set_safety_hooks(CarParams.SafetyModel.ford, FordSafetyFlags.CANFD)
     self.safety.init_tests()
+
+
+MSG_LaneChange_Disp = 0x4D6  # lanechgui2pnw: CAN FD cluster lane-change display
+
+
+class TestFordCANFDStockLaneChangeSafety(TestFordCANFDStockSafety):
+  """lanechgui2pnw: with safety-param bit 0x4000 openpilot is the ONLY sender of 0x4D6: the panda lets it
+  send the display frame and blocks the camera's copy (relay checked). The classes without the bit pin
+  the opposite: 0x4D6 is forwarded and openpilot may not send it (test_fwd_hook, test_spam_can_buses)."""
+  TX_MSGS = TestFordCANFDStockSafety.TX_MSGS + [[MSG_LaneChange_Disp, 0]]
+  RELAY_MALFUNCTION_ADDRS = {0: (*TestFordCANFDStockSafety.RELAY_MALFUNCTION_ADDRS[0], MSG_LaneChange_Disp)}
+  FWD_BLACKLISTED_ADDRS = {2: [*TestFordCANFDStockSafety.FWD_BLACKLISTED_ADDRS[2], MSG_LaneChange_Disp]}
+
+  def setUp(self):
+    self.packer = CANPackerSafety("ford_lincoln_base_pt")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.ford, FordSafetyFlags.CANFD | 0x4000)
+    self.safety.init_tests()
+
+  def test_lane_change_display_any_payload_without_authority(self):
+    """Display only: no actuation, so no authority gate, as BluePilot."""
+    self.safety.set_controls_allowed(False)
+    self.assertTrue(self._tx(libsafety_py.make_CANPacket(MSG_LaneChange_Disp, 0, bytes(8))))
 
 
 class TestFordLongitudinalSafetyBase(TestFordSafetyBase):
@@ -1300,8 +1460,8 @@ class TestFordCANFDLongitudinalSafety(TestFordLongitudinalSafetyBase):
   RELAY_MALFUNCTION_ADDRS = {0: (MSG_ACCDATA, MSG_ACCDATA_3, MSG_Lane_Assist_Data1, MSG_LateralMotionControl2,
                                  MSG_IPMA_Data)}
 
-  FWD_BLACKLISTED_ADDRS = {2: [MSG_ACCDATA, MSG_ACCDATA_3, MSG_Lane_Assist_Data1, MSG_LateralMotionControl2,
-                               MSG_IPMA_Data]}
+  # lkafwd2pnw: the camera's Lane_Assist_Data1 is forwarded at init (nothing held), see the test_lka_* tests
+  FWD_BLACKLISTED_ADDRS = {2: [MSG_ACCDATA, MSG_ACCDATA_3, MSG_LateralMotionControl2, MSG_IPMA_Data]}
 
   def setUp(self):
     self.packer = CANPackerSafety("ford_lincoln_base_pt")

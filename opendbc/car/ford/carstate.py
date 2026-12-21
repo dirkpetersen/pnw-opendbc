@@ -32,6 +32,7 @@ SignStatus = structs.CarState.CruiseState.SpeedLimitSignStatus
 class CarState(CarStateBase):
   def __init__(self, CP):
     super().__init__(CP)
+    self.pscm_lc_state = None  # lkafwd2pnw: set in update()
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
     if CP.transmissionType == TransmissionType.automatic:
       self.shifter_values = can_define.dv["PowertrainData_10"]["TrnRng_D_Rq"]
@@ -130,6 +131,9 @@ class CarState(CarStateBase):
     # (LaActAvail_D_Actl -> 0) while ABS or stability-control braking is active; both are in the same 0x213 frame.
     ret.espActive = bool(cp.vl["DesiredTorqBrk"]["AbsActv_B_Actl"]) or bool(cp.vl["DesiredTorqBrk"]["StabCtlBrkActv_B_Actl"])
 
+    # lkafwd2pnw: the PSCM's lane-centering status, for openpilot's own Lane_Assist_Data1 (carcontroller.py).
+    # None where the car does not send it (CAN): there openpilot always sends its own frame, as before.
+    self.pscm_lc_state = None
     if self.CP.flags & FordFlags.CANFD:
       # this signal is always 0 on non-CAN FD cars
       ret.steerFaultTemporary |= cp.vl["Lane_Assist_Data3_FD1"]["LatCtlSte_D_Stat"] not in (1, 2, 3)
@@ -141,6 +145,7 @@ class CarState(CarStateBase):
         c = cp.vl["Cluster_Info_3_FD1"]
         if ret.vEgoRaw >= 0.5 * CV.KPH_TO_MS:  # stopped: 0, not the offset alone
           ret.vEgoCluster = ret.vEgoRaw * c["DISPLAY_SPEED_SCALING"] / 100 + c["DISPLAY_SPEED_OFFSET"] * CV.KPH_TO_MS
+      self.pscm_lc_state = int(cp.vl["Lane_Assist_Data3_FD1"]["LatCtlSte_D_Stat"])
 
     # cruise state
     is_metric = cp.vl["INSTRUMENT_PANEL"]["METRIC_UNITS"] == 1 if not self.CP.flags & FordFlags.CANFD else False
