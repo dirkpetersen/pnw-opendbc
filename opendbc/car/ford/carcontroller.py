@@ -136,7 +136,9 @@ def _regen_gas_bias(gas: float, cfg: dict) -> float:
 
 
 LKA_LC_ENGAGED = (2, 3)  # lkafwd2pnw: LatCtlSte_D_Stat ContLatControlInProgress, RampOut
-LKA_FWD_CHECK_FRAMES = 100  # lkafwd2pnw: 1 s at 100 Hz of camera frames on bus 2 with none forwarded to bus 0
+# lkafwd2pnw: 250 ms at 100 Hz of camera frames on bus 2 with none forwarded to bus 0, counted once the last echo is
+# older than CarState.LKA_ECHO_MAX_AGE_NS (350 ms): own frame again about 0.6 s after the last one, under the PSCM's 1 s
+LKA_FWD_CHECK_FRAMES = 25
 
 
 def own_lka_frame_wanted(lat_active: bool, lc_state: int | None) -> bool:
@@ -852,8 +854,9 @@ class CarController(CarControllerBase):
     if self._lka_fwd_missing_frames > LKA_FWD_CHECK_FRAMES:
       # The panda does not forward the camera's frame (old firmware, failed flash): the PSCM would get
       # no Lane_Assist_Data1 at all. Send openpilot's own again, as before lkafwd2pnw, for this drive.
-      carlog.error("lkafwd2pnw: panda does not forward the camera Lane_Assist_Data1 (%.1f s, old panda firmware?): "
-                   + "sending own frame for the rest of this drive", self._lka_fwd_missing_frames * DT_CTRL)
+      carlog.error("lkafwd2pnw: panda does not forward the camera Lane_Assist_Data1 (none on bus 0 for %.2f s, old panda "
+                   + "firmware?): sending own frame for the rest of this drive",
+                   self._lka_fwd_missing_frames * DT_CTRL + CS.LKA_ECHO_MAX_AGE_NS / 1e9)
       self._lka_fwd_fallback = True
       lka_wanted = True
     lka_starting = lka_wanted and not self._lka_sending

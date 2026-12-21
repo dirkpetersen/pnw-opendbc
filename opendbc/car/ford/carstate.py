@@ -102,7 +102,10 @@ class CarState(CarStateBase):
 
   PSCM_LC_STATUS_MAX_AGE_NS = 150_000_000  # lkafwd2pnw: 5 frames of the 33 Hz status, as the panda (ford.h)
   PSCM_LC_MISSING_LOG_S = 2.0  # lkafwd2pnw: startup grace before "never received" is an error
-  LKA_ECHO_MAX_AGE_NS = 500_000_000  # lkafwd2pnw: Lane_Assist_Data1 is 33 Hz
+  # lkafwd2pnw: Lane_Assist_Data1 is 33 Hz. Over the panda's hand-over hold (ford.h FORD_LKA_HOLD_FRAMES: 7 camera frames,
+  # first forwarded frame after about 240 ms), and with LKA_FWD_CHECK_FRAMES under the PSCM's 1 s receive timeout
+  # (Carbon 2026-12-21: 500 ms + 1 s left bus 0 without Lane_Assist_Data1 for 1.5 s).
+  LKA_ECHO_MAX_AGE_NS = 350_000_000
 
   @staticmethod
   def _age_ok(cp, msg: str, sig: str, max_age_ns: int) -> bool:
@@ -649,6 +652,9 @@ class CarState(CarStateBase):
         cam_msgs = [(m, float("nan")) for m in CarState.UNIT_CAM_MSGS if m in known]
         pt_msgs += [(m, float("nan")) for m in CarState.CLUSTER_PT_MSGS if m in known]
     except Exception:
+      # Rule 2 (Carbon 2026-12-21): GPS, Pro Power, energy, cluster and traffic-sign messages go dark for this drive
+      carlog.exception("get_can_parsers: DBC probe failed: GPS, Pro Power, energy, cluster speed and traffic-sign "
+                       + "messages are NOT registered for this drive")
       pt_msgs = []
       cam_msgs = []
     if CP.flags & FordFlags.CANFD:

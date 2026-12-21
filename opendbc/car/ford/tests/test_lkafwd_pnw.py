@@ -282,3 +282,29 @@ def test_angle_mode_closed_loop_panda_never_drops_the_angle_bit(toggle, race):
         if not ok:
           blocked.append(i)
   assert steer == 60 and blocked == [], blocked
+
+
+def test_lightning_fallback_gap_under_the_pscm_timeout():
+  """Carbon 2026-12-21 (first review, finding 3): the panda does not forward the camera's 0x3CA (old firmware) and
+  openpilot stops steering. The gap on bus 0 between openpilot's last own 0x3CA and its fallback frame must stay under
+  the PSCM's 1 s receive timeout (it was 1.5 s: 500 ms echo age + 1 s check). Real carstate: the PSCM status and the
+  camera's 0x3CA every 30 ms, openpilot's own frames echoed on bus 128, nothing forwarded."""
+  ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1)
+  packer = CANPacker("ford_lincoln_base_pt")
+  status = packer.make_can_msg("Lane_Assist_Data3_FD1", 0, {"LatCtlSte_D_Stat": 1})
+  cam = packer.make_can_msg("Lane_Assist_Data1", 2, {})
+  now, own = 0, []
+  for i in range(300):
+    frames = [status, cam] if i % 3 == 0 else []
+    _, can_sends = ci.apply(_cc(i < 100), now)
+    now += int(DT_CTRL * 1e9)
+    frames += [(addr, dat, bus + 128) for addr, dat, bus in can_sends if bus == 0]
+    if any(addr == LKA_ADDR for addr, _, _ in can_sends):
+      own.append(i)
+    ci.update([(now, frames)])
+    ci.CS.out.vEgo = ci.CS.out.vEgoRaw = 20.0
+    ci.CS.out.canValid = True
+  last = max(f for f in own if f < 100)
+  fallback = min(f for f in own if f >= 100)
+  assert (fallback - last) * DT_CTRL < 1.0, f"no 0x3CA on bus 0 for {(fallback - last) * DT_CTRL:.2f} s"
+  assert ci.CC._lka_fwd_fallback

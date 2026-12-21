@@ -306,3 +306,18 @@ def test_press_governor_reports_a_press_in_progress():
   assert g.update(PRESS_FRAMES - 1, "dec") == "dec" and g.pressing
   g.update(PRESS_FRAMES, "dec")
   assert not g.pressing
+
+
+# ---------------------------------------------------------------- Rule 2: get_can_parsers probe
+
+def test_can_parser_probe_failure_is_logged(monkeypatch):
+  """Carbon 2026-12-21 (first review, finding 4): a failing DBC probe drops GPS, Pro Power, energy, cluster and
+  traffic-sign messages for the drive; that must be logged, not swallowed."""
+  from unittest import mock
+  from opendbc.car.ford import carstate
+  CP = _interface().CP
+  monkeypatch.setattr(carstate.CarState, "GPS_MSGS", None)  # None + list raises inside the probe
+  with mock.patch.object(carstate.carlog, "exception") as exc:
+    parsers = carstate.CarState.get_can_parsers(CP)
+  assert exc.call_count == 1 and "DBC probe failed" in exc.call_args[0][0]
+  assert Bus.pt in parsers  # the car still starts
