@@ -182,7 +182,8 @@ def test_lkas_ui_engaged_unchanged():
 
 # ---------------------------------------------------------------- tjapress2pnw
 
-def _tja_press_frames(monkeypatch, enabled, alpha_long=False, frames=330, driver_button=None, governor_pressing=False):
+def _tja_press_frames(monkeypatch, enabled, alpha_long=False, frames=330, driver_button=None, governor_pressing=False,
+                      cc_resume=False, own_press=None, icbm_calls=None):
   if not HAVE_CEREAL:
     pytest.skip("cereal not on PYTHONPATH: run from the pnw-pilot venv")
   ci = _interface(alpha_long)
@@ -195,6 +196,13 @@ def _tja_press_frames(monkeypatch, enabled, alpha_long=False, frames=330, driver
   if governor_pressing:
     ci.CC._icbm_enabled = False  # only the TJA gate is under test; the ICBM branch itself is not reached
     ci.CC._icbm_governor = SimpleNamespace(pressing=True)
+  if own_press is not None:  # madsresume2pnw / gasset2pnw: openpilot's own RESUME or SET- press, held every frame
+    ci.CC._resume_enabled = True
+    ci.CC._resume_button = lambda *a: True
+    ci.CC._resume_cmd = SimpleNamespace(mode=own_press)
+  if icbm_calls is not None:  # icbm2pnw: record every executor call, never press
+    ci.CC._icbm_enabled = True
+    ci.CC._icbm_buttons = lambda CS, cc_held: icbm_calls.append(ci.CC.frame)
   pressed = []
   real = fordcan.create_button_msg
 
@@ -206,6 +214,7 @@ def _tja_press_frames(monkeypatch, enabled, alpha_long=False, frames=330, driver
   cc = structs.CarControl()
   cc.enabled = enabled
   cc.latActive = enabled
+  cc.cruiseControl.resume = cc_resume
   cc = cc.as_reader()
   t = 0
   for _ in range(frames):
@@ -269,6 +278,24 @@ def test_tja_press_never_while_driver_holds_a_cruise_button(monkeypatch, button)
 
 def test_tja_press_never_inside_an_icbm_press(monkeypatch):
   assert _tja_press_frames(monkeypatch, True, governor_pressing=True) == []
+
+
+def test_tja_press_never_inside_openpilot_resume(monkeypatch):
+  # the RESUME branch matches only on BUTTONS_STEP frames; the frames between must not carry a TJA burst (Carbon)
+  assert _tja_press_frames(monkeypatch, True, cc_resume=True) == []
+
+
+@pytest.mark.parametrize("mode", ["res", "set"])
+def test_tja_press_never_inside_own_resume_or_set_press(monkeypatch, mode):
+  from opendbc.car.ford.icbm_pnw import SET_DIR
+  assert _tja_press_frames(monkeypatch, True, own_press=SET_DIR if mode == "set" else "res") == []
+
+
+def test_tja_press_never_skips_the_icbm_executor(monkeypatch):
+  calls = []
+  pressed = _tja_press_frames(monkeypatch, True, icbm_calls=calls)
+  assert calls == list(range(330))  # every frame, the 4 Hz poll included
+  assert len(pressed) == 30         # and the TJA press still goes out when ICBM does not press
 
 
 def test_press_governor_reports_a_press_in_progress():

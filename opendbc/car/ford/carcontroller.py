@@ -628,6 +628,14 @@ class CarController(CarControllerBase):
         resume_btn = False
         set_btn = False
 
+    # tjapress2pnw: the TJA-off press (sent in the ICBM branch below). Never inside openpilot's own RESUME / SET-
+    # presses: they match only on BUTTONS_STEP frames, so the frames between them would fall through to it (Carbon
+    # 2026-12-21). Sent inside the ICBM branch, so it never skips _icbm_buttons (its 4 Hz poll and press executor),
+    # and an ICBM press wins over it.
+    tja_press = ((CC.enabled or CC.latActive) and not self.CP.openpilotLongitudinalControl
+                 and not cc_held and not (CC.cruiseControl.resume or resume_btn or set_btn)
+                 and CS.acc_tja_status_stock_values["Tja_D_Stat"] != 0
+                 and (self.frame % CarControllerParams.TJA_PRESS_STEP) < CarControllerParams.TJA_PRESS_FRAMES)
     if CC.cruiseControl.resume and cc_held and not CC.cruiseControl.cancel:
       self._note_cc_held("openpilot RESUME")
     if CC.cruiseControl.cancel:
@@ -656,17 +664,14 @@ class CarController(CarControllerBase):
     # took the camera 26 s or more to accept), only while engaged, and never with openpilot longitudinal. Never while
     # the driver holds a cruise button or an ICBM SET press is in progress: create_button_msg zeroes the set/resume
     # bits, so a 10-frame burst inside a press would split it into two presses on the camera bus.
-    elif ((CC.enabled or CC.latActive) and not self.CP.openpilotLongitudinalControl
-          and not cc_held and not (self._icbm_governor is not None and self._icbm_governor.pressing)
-          and CS.acc_tja_status_stock_values["Tja_D_Stat"] != 0
-          and (self.frame % CarControllerParams.TJA_PRESS_STEP) < CarControllerParams.TJA_PRESS_FRAMES):
-      can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, tja_toggle=True))
     # icbm2pnw: steer the STOCK ACC set speed toward the brain's target via SET +/- taps (Lightning
     # only, never with op-long, never engages/resumes ACC — full envelope in icbm_pnw.py). Sent at
     # the SCCM 10 Hz cadence pattern to camera+main like cancel/resume above.
-    elif self._icbm_enabled:
-      btn = self._icbm_buttons(CS, cc_held)
-      if btn == "dec" and (self.frame % CarControllerParams.BUTTONS_STEP) == 0:
+    elif self._icbm_enabled or tja_press:
+      btn = self._icbm_buttons(CS, cc_held) if self._icbm_enabled else None
+      if tja_press and btn is None and not (self._icbm_governor is not None and self._icbm_governor.pressing):
+        can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, tja_toggle=True))
+      elif btn == "dec" and (self.frame % CarControllerParams.BUTTONS_STEP) == 0:
         # Caps stay DEC-ONLY (see icbm_pnw.py)
         can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, set_dec=True))
         can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.main, CS.buttons_stock_values, set_dec=True))
