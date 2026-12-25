@@ -8,6 +8,7 @@ from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.radar_interface import RadarInterface
 from opendbc.car.ford.values import CarControllerParams, DBC, Ecu, FordFlags, RADAR, FordSafetyFlags
 from opendbc.car.interfaces import CarInterfaceBase
+from opendbc.car.pnw_vehicle import PnwVehicle
 
 TransmissionType = structs.CarParams.TransmissionType
 
@@ -93,7 +94,7 @@ class CarInterface(CarInterfaceBase):
       ret.safetyConfigs[-1].safetyParam |= FordSafetyFlags.CANFD.value
       if lka_fallback_allowed():
         ret.safetyConfigs[-1].safetyParam |= FordSafetyFlags.LKA_FALLBACK.value
-      if lane_change_display_enabled():
+      if PnwVehicle(ret).lane_change_display and lane_change_display_enabled():
         ret.safetyConfigs[-1].safetyParam |= FordSafetyFlags.LANE_CHANGE_UI.value
 
       # TRON (SecOC) platforms are not supported.

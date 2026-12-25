@@ -31,7 +31,7 @@ READY = 4
 PENDING = {LEFT: 5, RIGHT: 6}
 CHANGING = {LEFT: 7, RIGHT: 8}
 CLEAR_FRAMES = 5       # 100 Hz frames of 0 after a change, as stock
-NO_STOCK_FRAMES = 1000  # 10 s without the camera's frame: say so
+NO_STOCK_FRAMES = 1000  # 10 s without the camera's first frame: say so
 
 
 def display_state(lc_state: int, lc_dir: int, available: bool) -> int:
@@ -47,7 +47,17 @@ class LaneChangeUi:
     self.last_state = OFF
     self.clear_frames = 0
     self.values_last = None
-    self.no_stock = 0
+    self.no_stock = 0  # frames in a row without a fresh camera frame
+    self.seen = False
+
+  def clear(self, packer, CAN) -> list:
+    """Forget everything; one OFF frame if the cluster still shows a state (the payload is the last one sent)."""
+    last, self.values_last = self.values_last, None
+    self.last_state = OFF
+    self.clear_frames = 0
+    if last is None or last["LaneChgStat_D_Dsply"] == OFF:
+      return []
+    return [packer.make_can_msg("LaneChange_Disp", CAN.main, {**last, "LaneChgStat_D_Dsply": OFF, "LaneChgStat2_D_Dsply": OFF})]
 
   def display(self, lc_state: int, lc_dir: int, v_ego: float) -> int:
     state = display_state(lc_state, lc_dir, v_ego >= LANE_CHANGE_SPEED_MIN)
@@ -62,12 +72,17 @@ class LaneChangeUi:
   def update(self, lat_active: bool, model, CS, packer, CAN, frame: int) -> list:
     """100 Hz. model: the modelV2 frame the lateral control uses, None without one (then the camera's frame is relayed)."""
     stock = CS.lane_change_disp_stock
-    if stock is None:  # never invent the rest of the frame: send nothing
+    log_at = 1 if self.seen else NO_STOCK_FRAMES  # a gap (over carstate's age limit) at once, a camera that never sent after 10 s
+    if stock is None:  # never invent the rest of the frame: clear the cluster, then send nothing
       self.no_stock += 1
-      if self.no_stock == NO_STOCK_FRAMES:
-        carlog.error("lanechgui2pnw: no LaneChange_Disp (0x4D6) from the camera for 10 s, the cluster gets no lane-change display")
-      return []
+      if self.no_stock == log_at:
+        carlog.error(f"lanechgui2pnw: LaneChange_Disp (0x4D6) from the camera {'stopped' if self.seen else 'never came'}, " +
+                     "the cluster gets no lane-change display")
+      return self.clear(packer, CAN)
+    if self.no_stock >= log_at:
+      carlog.warning(f"lanechgui2pnw: LaneChange_Disp (0x4D6) is back after {self.no_stock / 100:.1f} s without display")
     self.no_stock = 0
+    self.seen = True
 
     values = stock
     if lat_active and model is not None:

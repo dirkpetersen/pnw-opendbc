@@ -75,6 +75,10 @@ class PnwVehicle:
     # times at standstill. (Fable review 2026-09-07, must-fix 1.)
     self.pro_power_onboard: bool = fp == "FORD_F_150_LIGHTNING_MK1"
 
+    # lanechgui2pnw: openpilot may own the cluster's lane-change display (0x4D6). Lightning only: only there was it measured
+    # that no other module sends 0x4D6 on bus 0, and a single one would latch the panda's relay_malfunction.
+    self.lane_change_display: bool = fp == "FORD_F_150_LIGHTNING_MK1"
+
     # chargelog2pnw: carstate publishes BattStatus (battstatus_pnw.py). Only where the decode was checked against real
     # rlogs. The Tesla is the legacy (Raven) carstate path; mirrors selfdrive/controls/lib/pnw_vehicle.py.
     self.battery_status: bool = fp in ("FORD_F_150_LIGHTNING_MK1", "TESLA_MODEL_S_HW3")

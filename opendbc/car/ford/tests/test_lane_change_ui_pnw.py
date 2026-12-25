@@ -77,13 +77,47 @@ def test_one_hz_and_on_change():
 
 def test_no_camera_frame_sends_nothing_and_says_so():
   ui = U.LaneChangeUi()
-  with mock.patch.object(U.carlog, "error") as err:
+  with mock.patch.object(U.carlog, "error") as err, mock.patch.object(U.carlog, "warning") as back:
     for f in range(3 * U.NO_STOCK_FRAMES):
       assert step(ui, frame=f, stock=None) == []
       assert err.call_count == (1 if f >= U.NO_STOCK_FRAMES - 1 else 0)
+    assert step(ui, frame=1) and back.call_count == 1
+
+
+def test_a_normal_start_logs_nothing():
+  ui = U.LaneChangeUi()
+  with mock.patch.object(U.carlog, "error") as err, mock.patch.object(U.carlog, "warning") as back:
+    for f in range(110):
+      step(ui, frame=f, stock=None)
+    step(ui, frame=110)
+  assert err.call_count == back.call_count == 0
+
+
+@pytest.mark.parametrize("state, direction", [(LC_OFF, NONE), (LC_PRE, LEFT), (LC_STARTING, RIGHT)])
+def test_camera_gap_clears_the_cluster_once_and_forgets_the_change(state, direction):
+  ui = U.LaneChangeUi()
+  step(ui, frame=1, state=state, direction=direction)
+  with mock.patch.object(U.carlog, "error") as err, mock.patch.object(U.carlog, "warning") as back:
+    sent = [step(ui, frame=f, state=state, direction=direction, stock=None) for f in range(2, 300)]
+    assert [m[1].hex() for m in sent[0]] == [LIGHTNING_FRAME]  # the camera's payload, state 0
+    assert not any(sent[1:]) and err.call_count == 1
+    # the change ended in the gap: ready at once, off the 1 Hz tick, no 50 ms blank, no old state
+    assert step(ui, frame=301)[0][1][3] == U.READY
+    step(ui, frame=302)
+    assert err.call_count == 1 and back.call_count == 1
+
+
+def test_camera_gap_with_nothing_shown_sends_no_frame():
+  ui = U.LaneChangeUi()
+  step(ui, frame=1, lat=False)
+  assert step(ui, frame=2, lat=False, stock=None) == []
+  assert step(ui, frame=3, lat=False)  # back: the camera's frame at once, not up to 1 s later
 
 
 # ------------------------------------------------ through the real interface
+
+OTHER_CANFD = [CAR.FORD_ESCAPE_MK4_5, CAR.FORD_EXPEDITION_MK4, CAR.FORD_F_150_MK14, CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_RANGER_MK2]
+
 
 def make_interface(platform=CAR.FORD_F_150_LIGHTNING_MK1, on=True, alpha_long=False):
   with mock.patch.object(interface, "lane_change_display_enabled", return_value=on):
@@ -92,11 +126,33 @@ def make_interface(platform=CAR.FORD_F_150_LIGHTNING_MK1, on=True, alpha_long=Fa
 
 
 @pytest.mark.parametrize("platform, on, bit", [(CAR.FORD_F_150_LIGHTNING_MK1, True, True), (CAR.FORD_F_150_LIGHTNING_MK1, False, False),
-                                               (CAR.FORD_ESCAPE_MK4, True, False)])
-def test_bit_on_can_fd_only_and_nothing_sent_without_it(platform, on, bit):
+                                               (CAR.FORD_ESCAPE_MK4, True, False),
+                                               *[(c, True, False) for c in OTHER_CANFD]])
+def test_bit_on_the_lightning_only_and_nothing_sent_without_it(platform, on, bit):
   ci = make_interface(platform, on)
   assert bool(ci.CP.safetyConfigs[-1].safetyParam & FordSafetyFlags.LANE_CHANGE_UI) == bit
   assert (ci.CC._lane_change_ui is not None) == bit
+
+
+@pytest.mark.parametrize("disabled", [None, False, True])
+def test_the_real_param_read(disabled, tmp_path, monkeypatch):
+  """Not mocked: an inverted read or a misspelled key fails here. A key the pilot does not know must read as stock, logged."""
+  pytest.importorskip("openpilot.common.params")
+  from openpilot.common.params import Params, UnknownKeyName
+  monkeypatch.setenv("PARAMS_ROOT", str(tmp_path))
+  key = "DisableFordLaneChangeDisplay"
+  try:
+    registered = Params().check_key(key) is not None
+  except UnknownKeyName:
+    registered = False
+  if registered and disabled is not None:
+    Params().put_bool(key, disabled)
+  with mock.patch.object(interface.carlog, "exception") as exc:
+    got = interface.lane_change_display_enabled()
+  if not registered:
+    assert got is False and exc.call_count == 1
+    pytest.skip(f"{key} is not in this pilot's params_keys.h: polarity NOT tested, run with the pilot commit that registers it")
+  assert got is (not disabled) and exc.call_count == 0
 
 
 def test_unreadable_toggle_keeps_the_stock_display():
@@ -157,17 +213,78 @@ def test_card_sends_the_models_lane_change(on, alpha_long, ext):
   assert (safety.safety_fwd_hook(2, ADDR) == -1) == on
 
 
-def test_a_failure_is_logged_and_never_leaves_apply():
-  from opendbc.car.ford import carcontroller
+def model_msg(state, direction):
+  import cereal.messaging as messaging
+  msg = messaging.new_message('modelV2')
+  msg.modelV2.meta.laneChangeState = state
+  msg.modelV2.meta.laneChangeDirection = direction
+  return msg.as_reader().modelV2
+
+
+def lat_cc():
+  cc = structs.CarControl()
+  cc.enabled = cc.latActive = True
+  return cc.as_reader()
+
+
+def disp(sends):
+  return [m[1][3] for m in sends if m[0] == ADDR]
+
+
+def running_interface(frame=1):
   ci = make_interface()
   ci.update([(10_000_000, [(ADDR, bytes.fromhex(LIGHTNING_FRAME), 2)])])
-  ci.CC._lane_change_ui.update = mock.Mock(side_effect=RuntimeError("injected"))
-  cc = structs.CarControl().as_reader()
+  ci.CS.out.vEgo = ci.CS.out.vEgoRaw = 30.0
+  ci.CC._latext_angle = ci.CC._latext = ci.CC._longext = None
+  ci.CC._pcblend_enabled = False
+  ci.CC.frame = frame
+  return ci
+
+
+@pytest.mark.skipif(not HAVE_CEREAL, reason="cereal not on PYTHONPATH: run from the pnw-pilot venv")
+@pytest.mark.parametrize("off_frame_fails", [False, True])
+def test_a_failure_is_logged_clears_the_cluster_and_never_leaves_apply(off_frame_fails):
+  from opendbc.car.ford import carcontroller
+  ci = running_interface()
+  ci.CC._latext = NS(model=model_msg('laneChangeStarting', 'left'), update_sm=lambda: None, ss=None)
+  assert disp(ci.apply(lat_cc(), 0)[1]) == [7]
+  ui = ci.CC._lane_change_ui
+  ui.update = mock.Mock(side_effect=RuntimeError("injected"))
+  if off_frame_fails:
+    ui.clear = mock.Mock(side_effect=RuntimeError("injected"))
   with mock.patch.object(carcontroller.carlog, "exception") as exc:
-    for i in range(3):
-      _, sends = ci.apply(cc, i * int(DT_CTRL * 1e9))
-      assert not [m for m in sends if m[0] == ADDR]
-  assert ci.CC._lane_change_ui is None and exc.call_count == 1
+    sent = [disp(ci.apply(lat_cc(), i * int(DT_CTRL * 1e9))[1]) for i in range(1, 4)]
+  assert sent == ([[], [], []] if off_frame_fails else [[0], [], []])
+  assert ci.CC._lane_change_ui is None and exc.call_count == (2 if off_frame_fails else 1)
+
+
+@pytest.mark.skipif(not HAVE_CEREAL, reason="cereal not on PYTHONPATH: run from the pnw-pilot venv")
+@pytest.mark.parametrize("ext", ["_latext_angle", "_latext"])
+def test_lateral_fallback_in_mid_drive_is_logged_once_and_the_camera_frame_is_relayed(ext):
+  from opendbc.car.ford import carcontroller
+  ci = running_interface(frame=CarControllerParams.STEER_STEP - 1)
+
+  def boom(*a, **k):
+    raise RuntimeError("injected")
+  setattr(ci.CC, ext, NS(model=model_msg('laneChangeStarting', 'left'), update_sm=lambda: None, ss=None, update=boom))
+  with mock.patch.object(carcontroller.carlog, "error") as err, mock.patch.object(carcontroller.carlog, "exception"):
+    sent = [disp(ci.apply(lat_cc(), i * int(DT_CTRL * 1e9))[1]) for i in range(20)]
+  assert sent[:2] == [[7], [0]] and getattr(ci.CC, ext) is None  # frame 2 is a lateral step: it throws
+  assert not any(sent[2:]) and ci.CC._lane_change_ui is not None
+  assert sum("lanechgui2pnw" in c.args[0] for c in err.call_args_list) == 1
+
+
+@pytest.mark.skipif(not HAVE_CEREAL, reason="cereal not on PYTHONPATH: run from the pnw-pilot venv")
+@pytest.mark.parametrize("v_ego, alive, want", [(30.0, True, 8), (8.99, True, 0), (30.0, False, 0)])
+def test_blend_fallback_uses_its_own_model_only_while_it_reads_it(v_ego, alive, want):
+  from opendbc.car.ford import carcontroller
+  ci = running_interface()
+  ci.CC._pcblend_enabled, ci.CC._pcblend_sm = True, NS(alive={'modelV2': alive})
+  ci.CC._pcblend_model = model_msg('laneChangeFinishing', 'right')
+  ci.CS.out.vEgoRaw = v_ego
+  with mock.patch.object(carcontroller.carlog, "error") as err:
+    assert disp(ci.apply(lat_cc(), 0)[1]) == [want]
+  assert err.call_count == 0
 
 
 def test_never_checked_alive():

@@ -170,6 +170,7 @@ class CarController(CarControllerBase):
     # openpilot always sends its own Lane_Assist_Data1 and the panda blocks the camera's, as before.
     self._lka_camera_allowed = bool(CP.safetyConfigs[-1].safetyParam & FordSafetyFlags.LKA_FALLBACK) if CP.safetyConfigs else False
     self._lane_change_ui = LaneChangeUi() if CP.safetyConfigs and CP.safetyConfigs[-1].safetyParam & FordSafetyFlags.LANE_CHANGE_UI else None
+    self._lane_change_no_model_logged = False
     self.steer_alert_last = False
     self.lead_distance_bars_last = None
     self.distance_bar_frame = 0
@@ -521,6 +522,19 @@ class CarController(CarControllerBase):
       self._ppo_build_failed = True    # do not retry every second; the feature stays inert, loudly
       carlog.exception("lightning-extra2pnw: ProPowerArmer construction FAILED -- feature INERT")
       return None
+
+  def _lane_change_model(self, CC, CS):
+    """lanechgui2pnw: the modelV2 frame of the lateral path that steers now, None without one."""
+    ext = self._latext_angle or self._latext
+    if ext is not None:
+      return ext.model
+    if self._pcblend_enabled:  # reads modelV2 only while it blends, so outside that its frame is old
+      fresh = CC.latActive and CS.out.vEgoRaw > PC_BLEND_MIN_V and self._pcblend_sm.alive['modelV2']
+      return self._pcblend_model if fresh else None
+    if not self._lane_change_no_model_logged:
+      self._lane_change_no_model_logged = True
+      carlog.error("lanechgui2pnw: the lateral path has no model, the cluster gets the camera's lane-change display only")
+    return None
 
   def update(self, CC, CS, now_nanos):
     can_sends = []
@@ -997,11 +1011,14 @@ class CarController(CarControllerBase):
     # lanechgui2pnw: the panda blocks the camera's 0x4D6 only with the safety bit; without it openpilot sends none
     if self._lane_change_ui is not None:
       try:
-        ext = self._latext_angle or self._latext
-        can_sends.extend(self._lane_change_ui.update(CC.latActive, ext.model if ext else None, CS, self.packer, self.CAN, self.frame))
+        can_sends.extend(self._lane_change_ui.update(CC.latActive, self._lane_change_model(CC, CS), CS, self.packer, self.CAN, self.frame))
       except Exception:  # display only: it must never take steering down with it. The panda still blocks the camera's 0x4D6.
         carlog.exception("lanechgui2pnw: display failed, no lane-change display on the cluster until the next car start")
-        self._lane_change_ui = None
+        ui, self._lane_change_ui = self._lane_change_ui, None
+        try:
+          can_sends.extend(ui.clear(self.packer, self.CAN))
+        except Exception:
+          carlog.exception("lanechgui2pnw: the last OFF frame failed too, the cluster may keep the last state")
 
     self.main_on_last = main_on
     self.lkas_enabled_last = CC.latActive
