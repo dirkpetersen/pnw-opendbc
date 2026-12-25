@@ -210,7 +210,13 @@ class CarState(CarStateBase):
     ret.cruiseState.nonAdaptive = cp.vl["Cluster_Info1_FD1"]["AccEnbl_B_RqDrv"] == 0
     ret.cruiseState.standstill = cp.vl["EngBrakeData"]["AccStopMde_D_Rq"] == 3
     ret.accFaulted = cp.vl["EngBrakeData"]["CcStat_D_Actl"] in (1, 2)
-    if not self.CP.openpilotLongitudinalControl:
+    if self.CP.openpilotLongitudinalControl:
+      # brakefault2pnw: ported from BluePilot opendbc PR #125 (f75d38b6) and #109 (fc9b2154). The brake module (0x213)
+      # refuses ACC braking, or withdraws it at hot discs (450 degC, until 250), and the PCM is not told: cruise stays on.
+      # The withdrawal only counts with cruise on: the module also reads "not enabled" for 1-10 s after ignition.
+      brk = cp.vl["DesiredTorqBrk"]
+      ret.accFaulted |= brk["AccBrkDeny_B_Actl"] == 1 or (ret.cruiseState.enabled and brk["AccBrkDis_B_Actl"] == 1)
+    else:
       ret.accFaulted = ret.accFaulted or cp_cam.vl["ACCDATA"]["CmbbDeny_B_Actl"] == 1
 
     # gear
