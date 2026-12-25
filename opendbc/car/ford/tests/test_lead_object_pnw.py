@@ -37,11 +37,15 @@ class Truck:
     return ret
 
 
+def lost(ret):
+  return [p.measured for p in ret.points] == [False]
+
+
 def test_the_message_becomes_one_point():
   ret = Truck().msg(d=40., v=-2., y=1.)
   p, = ret.points
   assert (p.dRel, p.yRel, p.vRel, p.measured) == (pytest.approx(40.), pytest.approx(1.), pytest.approx(-2.), True)
-  assert not any(ret.errors.to_dict().values()) and not ret.leadObjectLost
+  assert not any(ret.errors.to_dict().values()) and not lost(ret)
 
 
 @pytest.mark.parametrize("kw", [{"conf": 0}, {"d": 96.}, {"d": 102.2}, {"d": 0.}])
@@ -49,7 +53,7 @@ def test_no_object_and_the_end_of_the_range_give_no_point(kw):
   t = Truck()
   assert t.msg().points
   ret = t.msg(**kw)
-  assert len(ret.points) == 0 and not ret.leadObjectLost
+  assert len(ret.points) == 0
 
 
 def test_opening_speed_comes_from_the_distance():
@@ -94,10 +98,10 @@ def test_a_lost_message_drops_the_point_logs_once_and_is_no_error(monkeypatch):
     t.step()
   got = [r for r in t.reports if r is not None]
   assert len(got) == 40                        # liveTracks stays at 20 Hz
-  assert all(r.leadObjectLost and len(r.points) == 0 and not any(r.errors.to_dict().values()) for r in got)
+  assert all(lost(r) and not any(r.errors.to_dict().values()) for r in got)
   assert len(errors) == 1 and back == []
   ret = t.msg()
-  assert ret.points and not ret.leadObjectLost and len(back) == 1
+  assert ret.points and not lost(ret) and len(back) == 1
 
 
 def test_a_truck_that_never_sends_it_stays_driveable():
@@ -105,7 +109,7 @@ def test_a_truck_that_never_sends_it_stays_driveable():
   for _ in range(300):
     t.step()
   got = [r for r in t.reports if r is not None]
-  assert got[-1].leadObjectLost and not any(got[-1].errors.to_dict().values())
+  assert lost(got[-1]) and not any(got[-1].errors.to_dict().values())
   assert t.ri.lead_object.rcp.can_valid
 
 
@@ -136,4 +140,4 @@ def test_stock_acc_keeps_the_empty_20_hz_report():
   ri = RadarInterface(params(alpha_long=False))
   got = [ri.update([]) for _ in range(100)]
   assert [i for i, r in enumerate(got) if r is not None] == list(range(4, 100, 5))
-  assert all(len(r.points) == 0 and not r.leadObjectLost for r in got if r is not None)
+  assert all(len(r.points) == 0 for r in got if r is not None)

@@ -51,8 +51,8 @@ class LeadObjectRadar:
     if self.age != 0 and (self.age < 10 or self.age % 5 != 0):
       return None
     ret = structs.RadarData()
-    ret.leadObjectLost = self.lost
-    ret.points = [self.point] if self.point is not None else []
+    # lost = one point that is not measured. Not a radar error (no alert), and no fork field in upstream's schema. radard drops it.
+    ret.points = [structs.RadarData.RadarPoint(measured=False)] if self.lost else [self.point] if self.point is not None else []
     return ret
 
   def _update_point(self, vl, t: float) -> None:
