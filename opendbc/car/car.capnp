@@ -340,6 +340,9 @@ struct RadarData @0x888ad6581cf0aacb {
   errors @3 :Error;
   points @1 :List(RadarPoint);
 
+  # pnw truckradar2pnw: Ford's lead object (0x3D7) stopped arriving. Not an Error: the camera lead takes over, no alert.
+  leadObjectLost @4 :Bool;
+
   struct Error {
     canError @0 :Bool;
     radarFault @1 :Bool;

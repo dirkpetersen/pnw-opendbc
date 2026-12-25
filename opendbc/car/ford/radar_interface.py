@@ -7,8 +7,10 @@ from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.ford.fordcan import CanBus
+from opendbc.car.ford.lead_object_pnw import LeadObjectRadar
 from opendbc.car.ford.values import DBC, RADAR
 from opendbc.car.interfaces import RadarInterfaceBase
+from opendbc.car.pnw_vehicle import PnwVehicle
 
 DELPHI_ESR_RADAR_MSGS = list(range(0x500, 0x540))
 
@@ -102,6 +104,7 @@ class RadarInterface(RadarInterfaceBase):
     self.scan_index_invalid_cnt = 0
     self.radar_unavailable_cnt = 0
     self.prev_headerScanIndex = 0
+    self.lead_object = LeadObjectRadar(CP) if PnwVehicle(CP).truck_radar else None  # truckradar2pnw
     if CP.radarUnavailable:
       self.rcp = None
     elif self.radar == RADAR.DELPHI_ESR:
@@ -115,6 +118,8 @@ class RadarInterface(RadarInterfaceBase):
       raise ValueError(f"Unsupported radar: {self.radar}")
 
   def update(self, can_strings):
+    if self.lead_object is not None:
+      return self.lead_object.update(can_strings)
     if self.rcp is None:
       return super().update(None)
 

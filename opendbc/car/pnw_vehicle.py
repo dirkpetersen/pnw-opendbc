@@ -100,6 +100,10 @@ class PnwVehicle:
     # when openpilot owns longitudinal, so gate on op_long: inert until Alpha Long is enabled.
     self.bp_long_follow: bool = self.op_long and fp == "FORD_F_150_LIGHTNING_MK1"
 
+    # truckradar2pnw: the radar interface reads Ford's own lead object (0x3D7, camera bus) as one radar point. Only with
+    # openpilot longitudinal; with stock ACC nothing uses a lead for control. Mirrors the openpilot-side field.
+    self.truck_radar: bool = self.op_long and fp == "FORD_F_150_LIGHTNING_MK1"
+
     # angle2pnw-faithful2 (2026-07-19): BluePilot bp-7.0 angle-primary lateral strategy
     # (LateralAngleExt) — Alan Polk's "Return of Angle Control" design (bluepilot.dev, 2026-07-15;
     # spec archived in drives/2026-07-18/lightning-angle-steering/). Sets c2 (curvature) and c3
