@@ -26,7 +26,7 @@ def lka_fallback_allowed() -> bool:
 
 
 def lane_change_display_enabled() -> bool:
-  """lanechgui2pnw: opt-out toggle "Disable Lane Change Display" (DisableFordLaneChangeDisplay, default OFF = display on).
+  """lanechgui2pnw: opt-out toggle "No Lane Change Display" (DisableFordLaneChangeDisplay, default OFF = display on).
   Read once at car init: it becomes safety-param bit LANE_CHANGE_UI, so it takes effect at the next drive start.
   A failed read leaves the bit off: the camera's own frame reaches the cluster, as on a stock truck. Logged."""
   try:

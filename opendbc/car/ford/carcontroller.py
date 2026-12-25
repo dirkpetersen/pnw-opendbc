@@ -171,6 +171,7 @@ class CarController(CarControllerBase):
     self._lka_camera_allowed = bool(CP.safetyConfigs[-1].safetyParam & FordSafetyFlags.LKA_FALLBACK) if CP.safetyConfigs else False
     self._lane_change_ui = LaneChangeUi() if CP.safetyConfigs and CP.safetyConfigs[-1].safetyParam & FordSafetyFlags.LANE_CHANGE_UI else None
     self._lane_change_no_model_logged = False
+    self._pcblend_read = False  # lanechgui2pnw: the blend read modelV2 in the running episode; display only, steering ignores it
     self.steer_alert_last = False
     self.lead_distance_bars_last = None
     self.distance_bar_frame = 0
@@ -528,9 +529,14 @@ class CarController(CarControllerBase):
     ext = self._latext_angle or self._latext
     if ext is not None:
       return ext.model
-    if self._pcblend_enabled:  # reads modelV2 only while it blends, so outside that its frame is old
-      fresh = CC.latActive and CS.out.vEgoRaw > PC_BLEND_MIN_V and self._pcblend_sm.alive['modelV2']
-      return self._pcblend_model if fresh else None
+    if self._pcblend_enabled:
+      if not (CC.latActive and CS.out.vEgoRaw > PC_BLEND_MIN_V):
+        self._pcblend_read = False  # it reads modelV2 only while it blends: the frame and its alive flag are old from here on
+        return None
+      if self._pcblend_read and self._pcblend_sm.alive['modelV2']:
+        return self._pcblend_model
+      if (self.frame % CarControllerParams.STEER_STEP) != 0:
+        return None  # the blend reads at its next step; no model after that step is an error, logged below
     if not self._lane_change_no_model_logged:
       self._lane_change_no_model_logged = True
       carlog.error("lanechgui2pnw: the lateral path has no model, the cluster gets the camera's lane-change display only")
@@ -807,9 +813,11 @@ class CarController(CarControllerBase):
       desired_curvature = actuators.curvature
       if self._pcblend_enabled and CC.latActive and CS.out.vEgoRaw > PC_BLEND_MIN_V:
         try:
+          self._pcblend_read = False
           self._pcblend_sm.update(0)
           if self._pcblend_sm.updated['modelV2']:
             self._pcblend_model = self._pcblend_gate.filter(self._pcblend_sm['modelV2'])
+          self._pcblend_read = True
           model = self._pcblend_model
           lane_changing = model is not None and model.meta.laneChangeState in (1, 2, 3)  # preLaneChange/Starting/Finishing
           if (model is not None and self._pcblend_sm.alive['modelV2'] and not lane_changing

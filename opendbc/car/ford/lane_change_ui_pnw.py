@@ -94,6 +94,7 @@ class LaneChangeUi:
 
     # 1 Hz and on change, as the camera sends it
     if (frame % CarControllerParams.LKAS_UI_STEP) == 0 or values != self.values_last:
-      self.values_last = values
-      return [packer.make_can_msg("LaneChange_Disp", CAN.main, values)]
+      msg = packer.make_can_msg("LaneChange_Disp", CAN.main, values)
+      self.values_last = values  # only once it is packed: clear() needs what the cluster really shows
+      return [msg]
     return []

@@ -275,16 +275,72 @@ def test_lateral_fallback_in_mid_drive_is_logged_once_and_the_camera_frame_is_re
 
 
 @pytest.mark.skipif(not HAVE_CEREAL, reason="cereal not on PYTHONPATH: run from the pnw-pilot venv")
-@pytest.mark.parametrize("v_ego, alive, want", [(30.0, True, 8), (8.99, True, 0), (30.0, False, 0)])
-def test_blend_fallback_uses_its_own_model_only_while_it_reads_it(v_ego, alive, want):
+def test_a_frame_that_cannot_be_packed_on_disengage_still_clears_the_cluster():
+  """The cluster shows 7; the disengage frame (state 0) fails to pack. It was never sent, so the OFF frame must still go out."""
   from opendbc.car.ford import carcontroller
   ci = running_interface()
-  ci.CC._pcblend_enabled, ci.CC._pcblend_sm = True, NS(alive={'modelV2': alive})
-  ci.CC._pcblend_model = model_msg('laneChangeFinishing', 'right')
-  ci.CS.out.vEgoRaw = v_ego
+  ci.CC._latext = NS(model=model_msg('laneChangeStarting', 'left'), update_sm=lambda: None, ss=None)
+  assert disp(ci.apply(lat_cc(), 0)[1]) == [7]
+  real, failed = ci.CC.packer.make_can_msg, []
+
+  def fail_once(name, *a):
+    if name == "LaneChange_Disp" and not failed:
+      failed.append(name)
+      raise RuntimeError("injected")
+    return real(name, *a)
+  ci.CC.packer = NS(make_can_msg=fail_once)
+  with mock.patch.object(carcontroller.carlog, "exception") as exc:
+    sends = ci.apply(structs.CarControl().as_reader(), int(DT_CTRL * 1e9))[1]
+  assert failed and [m[1].hex() for m in sends if m[0] == ADDR] == [LIGHTNING_FRAME]
+  assert ci.CC._lane_change_ui is None and exc.call_count == 1
+
+
+class BlendSM(dict):
+  """The blend's SubMaster: like the real one, `alive` and the data only change inside update()."""
+  def __init__(self, model):
+    super().__init__(modelV2=model)
+    self.next_alive, self.boom = True, False
+    self.alive, self.updated = {'modelV2': False}, {'modelV2': False}
+
+  def update(self, _):
+    if self.boom:
+      raise RuntimeError("injected")
+    self.alive, self.updated = {'modelV2': self.next_alive}, {'modelV2': self.next_alive}
+
+
+@pytest.mark.skipif(not HAVE_CEREAL, reason="cereal not on PYTHONPATH: run from the pnw-pilot venv")
+@pytest.mark.parametrize("pause", ["disengaged", "slow"])
+@pytest.mark.parametrize("after", ["alive", "dead", "raises"])
+def test_blend_fallback_model_counts_only_inside_the_running_episode(pause, after):
+  from opendbc.car.ford import carcontroller
+  step_n = CarControllerParams.STEER_STEP
+  ci = running_interface(frame=step_n)
+  sm = BlendSM(model_msg('laneChangeStarting', 'left'))
+  ci.CC._pcblend_enabled, ci.CC._pcblend_sm, ci.CC._pcblend_model = True, sm, None
+  ci.CC._pcblend_gate, ci.CC._pcblend_tidxs = NS(filter=lambda m: m), [0.0, 1.0]
+  state = []
+
+  def run(n, lat=True, v=30.0):
+    ci.CS.out.vEgo = 30.0  # the display's own 20 mph limit is not what is tested
+    ci.CS.out.vEgoRaw = v
+    for _ in range(n):
+      state.extend(disp(ci.apply(lat_cc() if lat else structs.CarControl().as_reader(), 0)[1]))
   with mock.patch.object(carcontroller.carlog, "error") as err:
-    assert disp(ci.apply(lat_cc(), 0)[1]) == [want]
-  assert err.call_count == 0
+    run(step_n)
+    assert state == [7]
+    run(step_n + 1, lat=pause != "disengaged", v=carcontroller.PC_BLEND_MIN_V if pause == "slow" else 30.0)
+    assert state == [7, 0] and err.call_count == 0
+    sm.next_alive, sm.boom = after == "alive", after == "raises"
+    run(step_n - 1)  # engaged again, the blend has not read a frame yet: the old lane change must not come back
+    assert state == [7, 0]
+    run(3 * step_n)
+    assert state == ([7, 0, 7] if after == "alive" else [7, 0])
+    if after == "alive":  # and a read that fails inside the episode does not freeze the last state on the cluster
+      assert err.call_count == 0
+      sm.boom = True
+      run(2 * step_n)
+      assert state == [7, 0, 7, 0]
+  assert sum("lanechgui2pnw" in c.args[0] for c in err.call_args_list) == 1
 
 
 def test_never_checked_alive():
