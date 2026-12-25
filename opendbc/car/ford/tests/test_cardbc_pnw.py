@@ -5,6 +5,7 @@
                     warnings win, the camera's TJA warning / text / hands-off fill in only when openpilot has none
   tjapress2pnw    the TJA-off press is held 10 frames, only while engaged, never with openpilot longitudinal (ceafafde)
   clusterspeed2pnw  vEgoCluster = ABS speed x the cluster's own calibration (ford-op 08c61db6)
+  hudchecksum2pnw  ACCDATA_3's checksum covers the TJA warning openpilot sends, not the camera's (BluePilot PR #154)
   pacinggas2pnw   the LongitudinalExt pacing gas cap never goes below 0 on a downhill (ford-op 287e58bd)
 """
 import importlib.util
@@ -12,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from opendbc.can import CANPacker
+from opendbc.can import CANPacker, CANParser
 from opendbc.car import DT_CTRL, Bus, gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.car_helpers import interfaces
@@ -156,6 +157,30 @@ def test_acc_ui_engaged_unchanged():
   _, _, v = fordcan_pnw.create_acc_ui_msg(_Packer(), CAN, _cp(), True, True, False, False,
                                           _hud(), dict(stock, TjaWarn_D_Rq=3), True, False, False, 1, 2)
   assert (v["Tja_D_Stat"], v["TjaWarn_D_Rq"], v["TjaMsgTxt_D_Dsply"]) == (7, 1, 2)
+
+
+# ---------------------------------------------------------------- hudchecksum2pnw
+
+# The Lightning camera's real frames (00000479--bb7784e14b seg 3 and 5; it never warned in our logs), and the
+# (counter, checksum, warning) BluePilot recorded on an F-150 while its camera did, set in the first of them.
+@pytest.mark.parametrize("frame,cam_warn", [
+  ("0a200801110000fa", 0), ("00200801110000ff", 0), ("1e200801110000f0", 0),
+  ("00200801110003fc", 3), ("1e200801110003ed", 3), ("06200801110007f5", 7),
+])
+@pytest.mark.parametrize("steering", [True, False])
+@pytest.mark.parametrize("op_warn", [0, 1, 3, 5])
+def test_acc_ui_checksum_covers_the_warning_sent(frame, cam_warn, steering, op_warn):
+  dat = bytes.fromhex(frame)
+  cam = CANParser(DBC, [("ACCDATA_3", 0)], 2)
+  cam.update([(1, [CanData(0x18A, dat, 2)])])
+  stock = cam.vl["ACCDATA_3"]
+  assert stock["TjaWarn_D_Rq"] == cam_warn and dat[7] == 255 - (dat[0] >> 1 & 0xF) - cam_warn
+  _, sent, _ = fordcan_pnw.create_acc_ui_msg(CANPacker(DBC), CAN, _cp(), True, steering, False, False, _hud(), stock,
+                                             True, False, False, op_warn, 0)
+  warn = sent[6] & 0x7
+  assert warn == (op_warn if steering else op_warn or cam_warn)
+  assert sent[0] >> 1 & 0xF == dat[0] >> 1 & 0xF
+  assert sent[7] == 255 - (sent[0] >> 1 & 0xF) - warn
 
 
 @pytest.mark.parametrize("main_on,hud_kw,lines", [

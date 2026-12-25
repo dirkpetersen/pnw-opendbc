@@ -244,6 +244,9 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
     # exist exactly when openpilot stops steering); the camera's value fills in only when openpilot has none.
     values["TjaWarn_D_Rq"] = tja_warn or stock_values["TjaWarn_D_Rq"]
     values["TjaMsgTxt_D_Dsply"] = tja_msg or stock_values["TjaMsgTxt_D_Dsply"]
+  # hudchecksum2pnw: ported from BluePilot opendbc PR #154 (2c3f05d2). HaDsply_No_Cs = 255 - HaDsply_No_Cnt - TjaWarn_D_Rq,
+  # and the camera's covers its own warning: move it to the one sent, or the cluster raises a takeover alarm after about 1 s.
+  values["HaDsply_No_Cs"] = int(stock_values["HaDsply_No_Cs"] + stock_values["TjaWarn_D_Rq"] - values["TjaWarn_D_Rq"]) & 0xFF
 
   if CP.openpilotLongitudinalControl:
     values.update({
