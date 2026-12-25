@@ -663,6 +663,9 @@ class CarState(CarStateBase):
                        + "messages are NOT registered for this drive")
       pt_msgs = []
       cam_msgs = []
+    # ipmarate2pnw (ford-op/opendbc #65): a 1 Hz message the camera can send in bursts. Read without a rate, the parser
+    # learned it from a burst and then dropped canValid every second. Required, as before; outside the probe on purpose.
+    cam_msgs.append(("IPMA_Data", 1))
     if CP.flags & FordFlags.CANFD:
       cam_msgs.append(("Lane_Assist_Data1", float("nan")))  # lkafwd2pnw: the camera's own frame (bus 2), not alive-checked
     return {

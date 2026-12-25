@@ -346,3 +346,22 @@ def test_can_parser_probe_failure_is_logged(monkeypatch):
     parsers = carstate.CarState.get_can_parsers(CP)
   assert exc.call_count == 1 and "DBC probe failed" in exc.call_args[0][0]
   assert Bus.pt in parsers  # the car still starts
+
+
+# ---------------------------------------------------------------- ipmarate2pnw
+
+@pytest.mark.parametrize("car", [CAR.FORD_ESCAPE_MK4, CAR.FORD_F_150_LIGHTNING_MK1])  # CAN and CAN FD
+def test_ipma_data_burst_does_not_teach_a_short_timeout(car):
+  cp = interfaces[car].get_non_essential_params(car)
+  cam = interfaces[car].CarState.get_can_parsers(cp)[Bus.cam]
+  cam.vl["IPMA_Data"]  # as carstate reads it: registers the message only if get_can_parsers did not
+  state = next(s for s in cam.message_states.values() if s.name == "IPMA_Data")
+  assert not state.ignore_alive  # still required
+  packer = CANPacker("ford_lincoln_base_pt")
+  burst = {i * 8 for i in range(16)}                   # 12.5 Hz for 1.2 s, in 10 ms steps
+  steady = {120 + i * 100 for i in range(1, 6)}        # then the normal 1 Hz
+  for i in range(max(steady) + 1):
+    t = 1_000_000_000 + i * 10_000_000
+    cam.update([(t, [packer.make_can_msg("IPMA_Data", 2, {})] if i in burst | steady else [])])
+    assert state.valid(t, False), f"IPMA_Data timed out at {i * 10} ms"
+  assert not state.valid(t + 11_000_000_000, False)    # a camera that really stops is still an error

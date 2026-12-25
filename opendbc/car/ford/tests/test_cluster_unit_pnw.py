@@ -194,11 +194,12 @@ class TestRegistration:
     cam = Car().CI.CS.get_can_parsers(Car().CI.CP)[Bus.cam]
     assert 0x3D9 in cam.message_states
     cam.vl["ACCDATA_3"]                                   # lazily registered, alive-checked
-    addr, dat, _ = CANPacker(DBC).make_can_msg("ACCDATA_3", 2, {})
+    # ipmarate2pnw: IPMA_Data is registered from the start, so a live camera sends it too
+    live = [CANPacker(DBC).make_can_msg(m, 2, {}) for m in ("ACCDATA_3", "IPMA_Data")]
     t = 0
     for i in range(600):                                  # 6 s, 100 Hz, no IPMA_Data2 at all
       t += DT
-      cam.update([(t, [(addr, dat, 2)])])
+      cam.update([(t, live)])
       assert cam.can_valid, f"IPMA_Data2 silence invalidated the camera parser at tick {i}"
     for _ in range(600):
       t += DT
