@@ -7,6 +7,7 @@ from opendbc.car.carlog import carlog
 from opendbc.car.lateral import ISO_LATERAL_ACCEL, apply_std_steer_angle_limits
 from opendbc.car.ford import fordcan
 from opendbc.car.ford import fordcan_pnw  # fordsafety2pnw: BluePilot 4-signal lateral builders
+from opendbc.car.ford.lane_change_ui_pnw import LaneChangeUi  # lanechgui2pnw
 from opendbc.car.ford.values import CarControllerParams, FordFlags, FordSafetyFlags, CAR
 # lightning-extra2pnw. Aliased with a leading underscore so the 100 Hz control loop does no import
 # work per frame, and so these names cannot be confused with the cruise-button constants.
@@ -168,6 +169,7 @@ class CarController(CarControllerBase):
     # lkafwd2pnw: the same safety-param bit the panda got, so host and panda always agree. Clear = toggle OFF:
     # openpilot always sends its own Lane_Assist_Data1 and the panda blocks the camera's, as before.
     self._lka_camera_allowed = bool(CP.safetyConfigs[-1].safetyParam & FordSafetyFlags.LKA_FALLBACK) if CP.safetyConfigs else False
+    self._lane_change_ui = LaneChangeUi() if CP.safetyConfigs and CP.safetyConfigs[-1].safetyParam & FordSafetyFlags.LANE_CHANGE_UI else None
     self.steer_alert_last = False
     self.lead_distance_bars_last = None
     self.distance_bar_frame = 0
@@ -991,6 +993,15 @@ class CarController(CarControllerBase):
         can_sends.append(fordcan.create_acc_ui_msg(self.packer, self.CAN, self.CP, main_on, CC.latActive,
                                                    fcw_alert, CS.out.cruiseState.standstill, show_distance_bars,
                                                    hud_control, CS.acc_tja_status_stock_values))
+
+    # lanechgui2pnw: the panda blocks the camera's 0x4D6 only with the safety bit; without it openpilot sends none
+    if self._lane_change_ui is not None:
+      try:
+        ext = self._latext_angle or self._latext
+        can_sends.extend(self._lane_change_ui.update(CC.latActive, ext.model if ext else None, CS, self.packer, self.CAN, self.frame))
+      except Exception:  # display only: it must never take steering down with it. The panda still blocks the camera's 0x4D6.
+        carlog.exception("lanechgui2pnw: display failed, no lane-change display on the cluster until the next car start")
+        self._lane_change_ui = None
 
     self.main_on_last = main_on
     self.lkas_enabled_last = CC.latActive

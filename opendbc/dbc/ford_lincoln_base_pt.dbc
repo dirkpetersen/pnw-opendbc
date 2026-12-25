@@ -3394,6 +3394,19 @@ BO_ 976 SuspensionRoad_Data: 8 IPMA_ADAS
  SG_ SrpDistRight_L_Actl : 14|9@0+ (0.02,0) [0|10.18] "meter"  GWM
  SG_ SrpDistLeft_L_Actl : 7|9@0+ (0.02,0) [0|10.18] "meter"  GWM
 
+BO_ 1238 LaneChange_Disp: 8 IPMA_ADAS
+ SG_ LaneChgPassthru_0 : 7|8@0+ (1,0) [0|255] "" XXX
+ SG_ LaneChgPassthru_1 : 15|6@0+ (1,0) [0|63] "" XXX
+ SG_ InLaneShiftRight_B_Dsply : 9|1@0+ (1,0) [0|1] "SED" GWM
+ SG_ InLaneShiftLeft_B_Dsply : 8|1@0+ (1,0) [0|1] "SED" GWM
+ SG_ LaneChgPassthru_2 : 23|8@0+ (1,0) [0|255] "" XXX
+ SG_ LaneChgPassthru_3 : 31|4@0+ (1,0) [0|15] "" XXX
+ SG_ LaneChgStat_D_Dsply : 27|4@0+ (1,0) [0|15] "SED" GWM
+ SG_ LaneChgPassthru_4 : 39|24@0+ (1,0) [0|16777215] "" XXX
+ SG_ LaneChgPassthru_5 : 63|3@0+ (1,0) [0|7] "" XXX
+ SG_ LaneChgStat2_D_Dsply : 60|4@0+ (1,0) [0|15] "SED" GWM
+ SG_ LaneChgPassthru_6 : 56|1@0+ (1,0) [0|1] "" XXX
+
 BO_ 973 Traffic_RecognitnData: 8 IPMA_ADAS
  SG_ TsrVl2PrmntMsgTxt_D_Rq : 60|2@0+ (1,0) [0|3] "SED"  GWM
  SG_ TsrVl1PrmntMsgTxt_D_Rq : 41|2@0+ (1,0) [0|3] "SED"  GWM

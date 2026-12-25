@@ -24,6 +24,18 @@ def lka_fallback_allowed() -> bool:
     return False
 
 
+def lane_change_display_enabled() -> bool:
+  """lanechgui2pnw: opt-out toggle "Disable Lane Change Display" (DisableFordLaneChangeDisplay, default OFF = display on).
+  Read once at car init: it becomes safety-param bit LANE_CHANGE_UI, so it takes effect at the next drive start.
+  A failed read leaves the bit off: the camera's own frame reaches the cluster, as on a stock truck. Logged."""
+  try:
+    from openpilot.common.params import Params
+    return not Params().get_bool("DisableFordLaneChangeDisplay")
+  except Exception:
+    carlog.exception("lanechgui2pnw: DisableFordLaneChangeDisplay unreadable, the cluster lane-change display stays stock")
+    return False
+
+
 class CarInterface(CarInterfaceBase):
   CarState = CarState
   CarController = CarController
@@ -81,6 +93,8 @@ class CarInterface(CarInterfaceBase):
       ret.safetyConfigs[-1].safetyParam |= FordSafetyFlags.CANFD.value
       if lka_fallback_allowed():
         ret.safetyConfigs[-1].safetyParam |= FordSafetyFlags.LKA_FALLBACK.value
+      if lane_change_display_enabled():
+        ret.safetyConfigs[-1].safetyParam |= FordSafetyFlags.LANE_CHANGE_UI.value
 
       # TRON (SecOC) platforms are not supported.
       # LateralMotionControl2 (0x3d6) and ACCDATA (0x186) are 16 bytes on SecOC platforms, 8 bytes

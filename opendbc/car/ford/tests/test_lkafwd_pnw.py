@@ -254,7 +254,11 @@ def test_angle_mode_closed_loop_panda_never_drops_the_angle_bit(toggle, race):
   ci.CS.pscm_lc_state = 2
   pt = (safety_tests.TestFordCANFDStockLkaFallbackSafety if toggle else safety_tests.TestFordCANFDStockSafety)()
   pt.setUp()
-  assert pt.safety.get_current_safety_param() == ci.CP.safetyConfigs[-1].safetyParam
+  # the param this car runs with; lanechgui2pnw adds its display bit when the pilot registers the toggle
+  param = ci.CP.safetyConfigs[-1].safetyParam
+  assert param & ~FordSafetyFlags.LANE_CHANGE_UI == pt.safety.get_current_safety_param()
+  pt.safety.set_safety_hooks(structs.CarParams.SafetyModel.ford, param)
+  pt.safety.init_tests()
   pt._drain_reset_latch()
   pt.safety.set_controls_allowed(True)
   v, curvature = 20.0, 0.004

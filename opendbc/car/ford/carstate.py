@@ -37,6 +37,7 @@ class CarState(CarStateBase):
     # lkafwd2pnw: the camera sends Lane_Assist_Data1 (bus 2) but none left the panda on bus 0 (its echo, bus 128)
     self.lka_fwd_missing = False
     self._pscm_lc_wait_start_nanos: int | None = None
+    self.lane_change_disp_stock: dict | None = None  # lanechgui2pnw: the camera's LaneChange_Disp; None = never seen or stale
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
     if CP.transmissionType == TransmissionType.automatic:
       self.shifter_values = can_define.dv["PowertrainData_10"]["TrnRng_D_Rq"]
@@ -106,6 +107,7 @@ class CarState(CarStateBase):
   # first forwarded frame after about 240 ms), and with LKA_FWD_CHECK_FRAMES under the PSCM's 1 s receive timeout
   # (Carbon 2026-12-21: 500 ms + 1 s left bus 0 without Lane_Assist_Data1 for 1.5 s).
   LKA_ECHO_MAX_AGE_NS = 350_000_000
+  LANE_CHANGE_DISP_MAX_AGE_NS = 3_500_000_000  # lanechgui2pnw: a 1 Hz frame, largest measured gap 1.01 s
 
   @staticmethod
   def _age_ok(cp, msg: str, sig: str, max_age_ns: int) -> bool:
@@ -266,6 +268,10 @@ class CarState(CarStateBase):
     # Stock values from IPMA so that we can retain some stock functionality
     self.acc_tja_status_stock_values = cp_cam.vl["ACCDATA_3"]
     self.lkas_status_stock_values = cp_cam.vl["IPMA_Data"]
+    # lanechgui2pnw: indexed only after the `in` check, which never registers (see _publish_car_gps)
+    self.lane_change_disp_stock = None
+    if "LaneChange_Disp" in cp_cam.vl and self._age_ok(cp_cam, "LaneChange_Disp", "LaneChgStat_D_Dsply", self.LANE_CHANGE_DISP_MAX_AGE_NS):
+      self.lane_change_disp_stock = dict(cp_cam.vl["LaneChange_Disp"])
 
     ret.buttonEvents = [
       *create_button_events(self.distance_button, prev_distance_button, {1: ButtonType.gapAdjustCruise}),
@@ -632,7 +638,8 @@ class CarState(CarStateBase):
   # undriveable. Registered on CAN FD only, where the decode runs.
   # fordtsr2pnw: Traffic_RecognitnData (0x3CD), the camera's traffic-sign speed limit. Same bus story as IPMA_Data2
   # (measured on src 2, relayed as src 128) and the same nan registration: a car without it must stay driveable.
-  UNIT_CAM_MSGS = ("IPMA_Data2", "Traffic_RecognitnData")
+  # lanechgui2pnw: LaneChange_Disp, the cluster's lane-change display (1 Hz).
+  UNIT_CAM_MSGS = ("IPMA_Data2", "Traffic_RecognitnData", "LaneChange_Disp")
   # clusterspeed2pnw: the cluster's speed calibration (0x434, src 0: 594 frames a segment in two Lightning rlogs).
   # nan frequency for the same reason as GPS_MSGS: a display value must not make the car undriveable.
   CLUSTER_PT_MSGS = ("Cluster_Info_3_FD1",)

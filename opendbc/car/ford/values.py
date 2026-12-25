@@ -49,7 +49,7 @@ class FordSafetyFlags(IntFlag):
   LONG_CONTROL = 1
   CANFD = 2
   LKA_FALLBACK = 0x2000  # lkafwd2pnw: forward the camera's Lane_Assist_Data1 while openpilot is not steering (ford.h)
-  # 0x4000 is BluePilot's lane-change display bit (lanechgui2pnw, panda side only; no host sets it yet)
+  LANE_CHANGE_UI = 0x4000  # lanechgui2pnw: openpilot, not the camera, sends the cluster's lane-change display 0x4D6 (ford.h)
 
 
 class FordFlags(IntFlag):
