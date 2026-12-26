@@ -138,19 +138,54 @@ def test_a_stale_frame_is_logged_with_its_reason(gap_log):
 
 def test_a_never_received_frame_is_logged_only_after_10_s(gap_log):
   ci = interface()
-  run_gap(ci, 1, 10, None)
+  ci.update([(0, [])])                   # card's first update has no CAN yet: the wait does not start there
+  run_gap(ci, 1000, 1010, None)
   assert gap_log() == []
-  run_gap(ci, 10, 30, None)
+  run_gap(ci, 1010, 1010.1, None)
   assert len(gap_log()) == 1 and "never received" in gap_log()[0]
+  run_gap(ci, 1010.1, 1040, None)
+  assert len(gap_log()) == 1
 
 
-def test_a_flapping_value_makes_at_most_one_line_per_10_s_and_the_last_state_is_logged(gap_log):
+def test_a_flapping_value_is_one_line_and_a_new_reason_comes_10_s_later(gap_log):
   ci = interface()
   for i in range(300):
     run_gap(ci, 1 + i / 10, 1.1 + i / 10, 3 if i % 2 else 0)
-  assert 2 <= len(gap_log()) <= 4
-  run_gap(ci, 31, 60, 5)
-  assert "invalid value 5" in gap_log()[-1]
+  assert len(gap_log()) == 1 and "invalid value 0" in gap_log()[0]
+  run_gap(ci, 31, 31.1, 5)
+  assert len(gap_log()) == 2 and "invalid value 5" in gap_log()[1]
+  run_gap(ci, 31.1, 41, 6)
+  assert len(gap_log()) == 2
+  run_gap(ci, 41, 41.2, 6)
+  assert len(gap_log()) == 3 and "invalid value 6" in gap_log()[2]
+
+
+@pytest.mark.parametrize("second", [0, None])
+def test_an_outage_after_valid_again_is_logged(second, gap_log):
+  """Carbon 2026-12-25, scenario A: "valid again" used the time of the fault lines and hid the next 9 s."""
+  ci = interface()
+  run_gap(ci, 1, 2, 3)
+  run_gap(ci, 2, 2.2, 7)
+  run_gap(ci, 2.2, 12.1, 3)
+  assert len(gap_log()) == 1
+  run_gap(ci, 12.1, 12.5, 3)             # 10 s after the last bad value
+  assert len(gap_log()) == 2 and "valid again: 3" in gap_log()[1]
+  run_gap(ci, 12.5, 21.9, second)
+  assert len(gap_log()) == 3 and ("stale" if second is None else "invalid value 0") in gap_log()[2]
+
+
+def test_short_faults_again_and_again_are_not_called_valid(gap_log):
+  """Carbon 2026-12-25, scenario B: 0.2 s of value 0 every 5 s."""
+  ci = interface()
+  run_gap(ci, 1, 2, 3)
+  for start in (2, 7, 12, 17, 22):
+    run_gap(ci, start, start + 0.2, 0)
+    run_gap(ci, start + 0.2, start + 5, 3)
+  assert len(gap_log()) == 1 and "invalid value 0" in gap_log()[0]
+  run_gap(ci, 27, 40, 3)
+  assert len(gap_log()) == 2 and "valid again: 3" in gap_log()[1]
+  run_gap(ci, 40, 40.1, 0)
+  assert len(gap_log()) == 3
 
 
 @pytest.mark.parametrize("platform,alpha_long", [(LIGHTNING, False), (CAR.FORD_F_150_MK14, True)])
@@ -224,15 +259,15 @@ STOCK = {"HaDsply_No_Cs": 200, "HaDsply_No_Cnt": 5, "AccStopStat_D_Dsply": 1, "A
          "FcwAudioWarn_B_Rq": 0, "AccTGap_D_Dsply": 4, "AccMemEnbl_B_RqDrv": 1, "FdaMem_B_Stat": 1, "Tja_D_Stat": 0}
 
 
-def _build(module, op_long, enabled, standstill, lead, fcw, **kw):
+def _build(module, op_long, enabled, standstill, lead, fcw, bars=True, **kw):
   ci_cp = interface(alpha_long=op_long).CP
   hud = structs.CarControl().hudControl
   hud.leadDistanceBars, hud.leadVisible = 2, lead
   packer = CANPacker(DBC)
   if module is fordcan:
-    msg = fordcan.create_acc_ui_msg(packer, CanBus(ci_cp), ci_cp, True, enabled, fcw, standstill, True, hud, STOCK, **kw)
+    msg = fordcan.create_acc_ui_msg(packer, CanBus(ci_cp), ci_cp, True, enabled, fcw, standstill, bars, hud, STOCK, **kw)
   else:
-    msg = fordcan_pnw.create_acc_ui_msg(packer, CanBus(ci_cp), ci_cp, True, enabled, fcw, standstill, hud, STOCK, True, False, True, 1, 2, **kw)
+    msg = fordcan_pnw.create_acc_ui_msg(packer, CanBus(ci_cp), ci_cp, True, enabled, fcw, standstill, hud, STOCK, True, False, bars, 1, 2, **kw)
   parser = CANParser(DBC, [("ACCDATA_3", float("nan"))], 0)
   parser.update([(1, [msg])])
   return dict(parser.vl["ACCDATA_3"])
@@ -252,6 +287,8 @@ def test_only_the_two_gap_signals_of_0x18a_differ(module, op_long):
     if op_long:                                                  # the values themselves, not only "the same as before"
       enabled, standstill, lead, fcw = case
       assert (now["AccStopStat_D_Dsply"], now["AccFllwMde_B_Dsply"], now["AccStopMde_B_Dsply"]) == (2 * standstill, lead, standstill)
+      assert (now["AccMsgTxt_D2_Rq"], now["AccWarn_D_Dsply"]) == (0, 0)
+      assert _build(module, op_long, *case, bars=False)["AccTGap_B_Dsply"] == 0
 
 
 def _ui_frames(ci, changes, n):
@@ -266,18 +303,23 @@ def _ui_frames(ci, changes, n):
   return out
 
 
-def test_the_cluster_frame_goes_out_at_once_when_the_cameras_gap_or_bars_change():
+@pytest.mark.parametrize("bp_ui", [False, True])
+def test_the_cluster_frame_goes_out_at_once_when_the_cameras_gap_or_bars_change(bp_ui):
   ci = interface()
-  ci.CC._latext = None
-  assert _ui_frames(ci, {0: (1, 0), 7: (1, 1), 13: (4, 1), 25: (4, 1)}, 45) == [0, 7, 13, 20, 40]
+  ci.CC._latext = _Latext() if bp_ui else None
+  assert _ui_frames(ci, {0: (1, 0), 7: (1, 1), 13: (4, 1), 25: (4, 1), 33: (4, 0)}, 45) == [0, 7, 13, 20, 33, 40]
 
 
-def test_another_ford_keeps_the_5_hz_of_the_cluster_frame():
-  assert _ui_frames(interface(CAR.FORD_F_150_MK14), {0: (1, 0), 7: (1, 1), 13: (4, 1)}, 45) == [0, 20, 40]
+@pytest.mark.parametrize("platform,alpha_long", [(LIGHTNING, False), (CAR.FORD_F_150_MK14, True)])
+def test_another_ford_and_stock_acc_keep_the_5_hz_of_the_cluster_frame(platform, alpha_long):
+  assert _ui_frames(interface(platform, alpha_long), {0: (1, 0), 7: (1, 1), 13: (4, 1)}, 45) == [0, 20, 40]
 
 
-def test_another_ford_with_openpilot_longitudinal_shows_openpilots_level():
-  got = _acc_ui(interface(CAR.FORD_F_150_MK14), gap=4, show=0, bars=2)
+@pytest.mark.parametrize("bp_ui", [False, True])
+def test_another_ford_with_openpilot_longitudinal_shows_openpilots_level(bp_ui):
+  ci = interface(CAR.FORD_F_150_MK14)
+  ci.CC._latext = _Latext() if bp_ui else None
+  got = _acc_ui(ci, gap=4, show=0, bars=2)
   assert set(got) == {(2, 1)}   # bars for 4 s after the level changed, as before
 
 
@@ -302,6 +344,7 @@ def test_carcontroller_publishes_the_setting():
   _acc_ui(ci, gap=3, show=0, bars=2)
   assert mem.put and all(k == "FordLatStatus" and v["gap"] == 3 and {"mode", "ts", "mono"} < set(v) for k, v in mem.put)
   monos = [v["mono"] for _, v in mem.put]
+  assert {v["mode"] for _, v in mem.put} <= {"4sig", "angle", "pc", "stock"}
   assert t0 <= monos[0] and monos == sorted(monos) and monos[-1] <= time.monotonic()     # never rounded into the future
   assert abs(mem.put[-1][1]["ts"] - time.time()) < 5                                     # wall clock, for the other readers
 
@@ -322,8 +365,16 @@ def test_a_new_setting_is_published_at_once_and_no_value_is_none():
   assert _published(interface(), {3: 1, 30: 4, 60: 7}, 80) == [(0, None), (3, 1), (25, 1), (30, 4), (50, 4), (60, None), (75, None)]
 
 
-def test_another_ford_keeps_the_4_hz():
-  assert [f for f, _ in _published(interface(CAR.FORD_F_150_MK14), {3: 1, 30: 4}, 80)] == [0, 25, 50, 75]
+def test_the_time_stamp_is_not_rounded(monkeypatch):
+  monkeypatch.setattr(time, "monotonic", lambda: 100.00678)
+  ci = interface()
+  _published(ci, {}, 1)
+  assert ci.CC._latstat_params.put[0][1]["mono"] == 100.00678
+
+
+@pytest.mark.parametrize("platform,alpha_long", [(LIGHTNING, False), (CAR.FORD_F_150_MK14, True)])
+def test_another_ford_and_stock_acc_keep_the_4_hz(platform, alpha_long):
+  assert [f for f, _ in _published(interface(platform, alpha_long), {3: 1, 30: 4}, 80)] == [0, 25, 50, 75]
 
 
 @pytest.fixture
@@ -339,7 +390,7 @@ def test_a_failed_publish_is_logged_and_changes_nothing(cc_log):
     return ci, _acc_ui(ci, gap=3, show=0, bars=2)
   (ok, frames_ok), (bad, frames_bad) = run(False), run(True)
   assert frames_ok == frames_bad and ok.CC.frame == bad.CC.frame == 59
-  assert len(cc_log()) == 1 and bad.CC._latstat_err >= 2
+  assert len(cc_log()) == 1 and bad.CC._latstat_err == 3        # frames 0, 25, 50: never at 100 Hz
   bad.CC._latstat_params.fail = False
   _acc_ui(bad, gap=3, show=0, bars=2)
   assert len(cc_log()) == 2 and "again" in cc_log()[-1] and bad.CC._latstat_err == 0
@@ -350,9 +401,11 @@ def test_a_failed_publish_is_logged_and_changes_nothing(cc_log):
 
 def test_a_long_publish_failure_is_repeated_in_the_log(cc_log):
   ci = interface()
-  ci.CC._latstat_params, ci.CC._latstat_err = _Mem(fail=True), 998
-  _acc_ui(ci, gap=3, show=0, bars=2)
-  assert ci.CC._latstat_err >= 1000 and len(cc_log()) == 1
+  ci.CC._latstat_params = _Mem(fail=True)
+  for before, lines in ((1, 0), (498, 0), (998, 1)):
+    ci.CC._latstat_err = before
+    _acc_ui(ci, gap=3, show=0, bars=2)
+    assert ci.CC._latstat_err >= before + 2 and len(cc_log()) == lines
 
 
 def test_a_store_that_does_not_open_is_logged(cc_log, monkeypatch):

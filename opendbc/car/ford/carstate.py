@@ -50,7 +50,8 @@ class CarState(CarStateBase):
     self.gap_setting: int | None = None
     self._truck_gap = PnwVehicle(CP).truck_gap
     self._gap_start_nanos: int | None = None
-    self._gap_log_nanos: int | None = None
+    self._gap_log_nanos: int | None = None   # last fault line
+    self._gap_bad_nanos = 0                  # last time without a valid value
     self._gap_why_logged = ""
     self.lc_button = 0
     # onebutton2pnw: the ACC master ON/OFF button on the wheel. Surfaced as a mainCruise button
@@ -315,7 +316,8 @@ class CarState(CarStateBase):
     return ret
 
   def _read_gap_setting(self, cp_cam) -> int | None:
-    """fordgap2pnw: 1 to 4, or None with the reason in the log (each change of the reason, at most one line per GAP_LOG_S)."""
+    """fordgap2pnw: 1 to 4, or None with the reason in the log (each new reason, at most one line per GAP_LOG_S).
+    "valid again" comes after GAP_LOG_S without a fault, so the next fault after it is always logged."""
     raw = int(cp_cam.vl["ACCDATA_3"]["AccTGap_D_Dsply"])
     if self._age_ok(cp_cam, "ACCDATA_3", "AccTGap_D_Dsply", GAP_MAX_AGE_NS):
       why = "" if 1 <= raw <= 4 else f"invalid value {raw}"
@@ -325,11 +327,15 @@ class CarState(CarStateBase):
     if self._truck_gap and now != 0:     # only there somebody follows it
       if self._gap_start_nanos is None:
         self._gap_start_nanos = now
-      wait_from = self._gap_start_nanos if why == "never received" else self._gap_log_nanos
-      if why != self._gap_why_logged and (wait_from is None or now - wait_from >= GAP_LOG_S * 1e9):
-        self._gap_why_logged, self._gap_log_nanos = why, now
-        carlog.warning(f"fordgap2pnw: ACCDATA_3 AccTGap_D_Dsply {why}: no gap setting from the truck" if why else
-                       f"fordgap2pnw: ACCDATA_3 AccTGap_D_Dsply valid again: {raw}")
+      if why:
+        self._gap_bad_nanos = now
+        wait_from = self._gap_start_nanos if why == "never received" else self._gap_log_nanos
+        if why != self._gap_why_logged and (wait_from is None or now - wait_from >= GAP_LOG_S * 1e9):
+          self._gap_why_logged, self._gap_log_nanos = why, now
+          carlog.warning(f"fordgap2pnw: ACCDATA_3 AccTGap_D_Dsply {why}: no gap setting from the truck")
+      elif self._gap_why_logged and now - self._gap_bad_nanos >= GAP_LOG_S * 1e9:
+        self._gap_why_logged = ""
+        carlog.warning(f"fordgap2pnw: ACCDATA_3 AccTGap_D_Dsply valid again: {raw}")
     return None if why else raw
 
   def _gear_from_can(self, cp) -> structs.CarState.GearShifter:
