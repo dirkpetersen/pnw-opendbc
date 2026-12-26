@@ -121,15 +121,13 @@ def test_disengaged_then_engage_transition():
   assert type(new_actuators.curvature) is float
 
 
-def test_oplong_bp_follow_smoke():
-  """fordlong2pnw: op-long engaged sweep through the BP follow path (LongitudinalExt),
-  incl. above the 50 mph deadband; outputs must stay plain floats."""
+def test_oplong_smoke():
+  """op-long engaged sweep from standstill to highway; outputs must stay plain floats."""
   if not HAVE_CEREAL:
     pytest.skip("cereal not on PYTHONPATH")
   ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1, alpha_long=True)
   ci.update([])
   assert ci.CC._latext is not None
-  assert ci.CC._longext is not None, "bp_long_follow capability did not construct LongitudinalExt"
 
   now = 0
   for v_ego in [0.0, 15.0, 25.0, 31.0]:
@@ -150,7 +148,7 @@ def test_oplong_bp_follow_smoke():
 
 
 def test_ext_failures_fall_back_not_crash():
-  """Injected failures in EITHER ext must fall back to stock paths, never raise out of apply()."""
+  """An injected failure in the lateral ext must fall back to the stock path, never raise out of apply()."""
   if not HAVE_CEREAL:
     pytest.skip("cereal not on PYTHONPATH")
   ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1, alpha_long=True)
@@ -164,19 +162,11 @@ def test_ext_failures_fall_back_not_crash():
   cc.actuators.accel = -1.0
   cc = cc.as_reader()
 
-  class BoomLong:
-    disable_downhill_comp_UI = True
-    def update(self, *a, **k): raise RuntimeError("injected")
   class BoomLat:
     def update_sm(self): pass
     def update(self, *a, **k): raise RuntimeError("injected")
 
-  ci.CC._longext = BoomLong()
   now = 0
-  for _ in range(60):
-    ci.apply(cc, now); now += int(DT_CTRL * 1e9)
-  assert ci.CC._longext is None, "long fallback did not disarm the failing ext"
-
   ci.CC._latext = BoomLat()
   for _ in range(60):
     ci.apply(cc, now); now += int(DT_CTRL * 1e9)

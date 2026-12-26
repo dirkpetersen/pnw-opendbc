@@ -229,16 +229,6 @@ class CarController(CarControllerBase):
     self._angle_mode_engaged = False
     self._shadow_curvature = 0.0
 
-    # fordlong2pnw: BluePilot highway follow control. Needs the radarState SubMaster that
-    # LateralCurvExt owns, so it activates only alongside a live 4-signal path; falls back to
-    # the stock ACC message on any failure (same never-kill-card policy as lateral).
-    self._longext = None
-    if veh.bp_long_follow and self._latext is not None:
-      try:
-        from opendbc.car.ford.longitudinal_ext_pnw import LongitudinalExt
-        self._longext = LongitudinalExt()
-      except Exception:
-        self._longext = None
     # fordlat_pnw human-turn reset (see fordlat_pnw.py) — guarded like everything else
     self._htreset = None
     if veh.ht_reset and self._latext is None:
@@ -545,7 +535,7 @@ class CarController(CarControllerBase):
   def update(self, CC, CS, now_nanos):
     can_sends = []
 
-    # fordsafety2pnw: BluePilot updates SubMaster (modelV2/liveParameters/selfdriveState/radarState)
+    # fordsafety2pnw: BluePilot updates SubMaster (modelV2/liveParameters/selfdriveState)
     # and the vehicle model every frame, before the lateral step
     if self._latext is not None:
       self._latext.update_sm()
@@ -944,47 +934,19 @@ class CarController(CarControllerBase):
 
       stopping = CC.actuators.longControlState == LongCtrlState.stopping
 
-      lng = None
-      if self._longext is not None and self._latext is not None:
-        # fordlong2pnw: BP follow control on top of the stock-processed accel/gas. Downhill
-        # clamp applied here per BP (disable_downhill_comp_UI default): negative pitch -> 0.
-        try:
-          pitch_for_bp = accel_due_to_pitch
-          if self._longext.disable_downhill_comp_UI and pitch_for_bp < 0:
-            pitch_for_bp = 0.0
-          lng = self._longext.update(CC, CS, self._latext.sm, accel, gas, pitch_for_bp,
-                                     CS.out.vEgo * 2.23694, stopping, V_CRUISE_MAX)
-        except Exception:
-          carlog.exception("LongitudinalExt failed — falling back to stock long for this drive")
-          self._longext = None
-          lng = None
-
-      # fordlong2pnw hop fix (field incident 2026-07-12, city stop-and-go "hopping like a horse"):
-      # ONLY use the BP acc message (narrow -0.14/-0.06 brake hysteresis + precharge split) when BP
-      # follow control is ACTUALLY applied (bp_long_used: >50mph deadband etc.). Below the deadband
-      # the BP path previously still owned the brake bit with its narrow band -> the request
-      # flapped around gentle city decels and pulsed the brakes. Stock path = stock 0.0/0.3
-      # hysteresis, byte-identical to pre-port city behavior.
       # fordregen2pnw Fix B: reload the regen tuning at ~1 Hz so on-road refinement of
       # /data/pnw/regen.json takes effect without a rebuild (negligible I/O at 1 Hz).
       if (self.frame % 100) == 0:
         self._regen_cfg = _load_regen_config()
 
-      if lng is not None and lng.bp_long_used:
-        # apply the regen-bite gas bias to whichever gas actually goes on the wire (BP path, >50 mph).
-        bp_gas = lng.gas + (_regen_gas_bias(lng.gas, self._regen_cfg) if CC.longActive else 0.0)
-        can_sends.append(fordcan_pnw.create_acc_msg(
-          self.packer, self.CAN, CC.longActive, bp_gas, lng.accel, lng.accel_pred_send,
-          lng.stopping, lng.brake_actuate, lng.precharge_actuate, v_ego_kph=lng.target_speed))
-        self.accel = lng.accel
-        self.gas = bp_gas
-      else:
-        # TODO: look into using the actuators packet to send the desired speed
-        st_gas = gas + (_regen_gas_bias(gas, self._regen_cfg) if CC.longActive else 0.0)
-        can_sends.append(fordcan.create_acc_msg(self.packer, self.CAN, CC.longActive, st_gas, accel, stopping, self.brake_request, v_ego_kph=V_CRUISE_MAX))
+      # hwybrake2pnw: this ACC message at EVERY speed. self.accel starts the rate limit above, so it must stay the value
+      # that limit produced: the removed BluePilot follow path set it to 0 above 50 mph and the truck never braked.
+      # TODO: look into using the actuators packet to send the desired speed
+      st_gas = gas + (_regen_gas_bias(gas, self._regen_cfg) if CC.longActive else 0.0)
+      can_sends.append(fordcan.create_acc_msg(self.packer, self.CAN, CC.longActive, st_gas, accel, stopping, self.brake_request, v_ego_kph=V_CRUISE_MAX))
 
-        self.accel = accel
-        self.gas = st_gas
+      self.accel = accel
+      self.gas = st_gas
 
     ### ui ###
     send_ui = (self.main_on_last != main_on) or (self.lkas_enabled_last != CC.latActive) or (self.steer_alert_last != steer_alert)

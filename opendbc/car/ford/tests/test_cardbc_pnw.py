@@ -6,7 +6,6 @@
   tjapress2pnw    the TJA-off press is held 10 frames, only while engaged, never with openpilot longitudinal (ceafafde)
   clusterspeed2pnw  vEgoCluster = ABS speed x the cluster's own calibration (ford-op 08c61db6)
   hudchecksum2pnw  ACCDATA_3's checksum covers the TJA warning openpilot sends, not the camera's (BluePilot PR #154)
-  pacinggas2pnw   the LongitudinalExt pacing gas cap never goes below 0 on a downhill (ford-op 287e58bd)
 """
 import importlib.util
 from types import SimpleNamespace
@@ -18,7 +17,6 @@ from opendbc.car import DT_CTRL, Bus, gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.ford import fordcan, fordcan_pnw
-from opendbc.car.ford.longitudinal_ext_pnw import LongitudinalExt
 from opendbc.car.ford.values import CAR, CarControllerParams, FordFlags
 
 LIGHTNING = CAR.FORD_F_150_LIGHTNING_MK1
@@ -261,38 +259,6 @@ def test_tja_press_never_when_not_engaged(monkeypatch):
 
 def test_tja_press_never_with_openpilot_long(monkeypatch):
   assert _tja_press_frames(monkeypatch, True, alpha_long=True) == []
-
-
-# ---------------------------------------------------------------- pacinggas2pnw
-
-class _SM:
-  def __init__(self, lead):
-    self.valid = {'radarState': True}
-    self._rs = SimpleNamespace(leadOne=lead)
-
-  def __getitem__(self, key):
-    return self._rs
-
-
-def _pacing(pitch, op_gas):
-  ext = LongitudinalExt()
-  v = 25.0
-  lead = SimpleNamespace(status=True, dRel=50.0, vRel=0.0, vLead=v)
-  sm = _SM(lead)
-  CC = SimpleNamespace(longActive=True)
-  CS = SimpleNamespace(out=SimpleNamespace(vEgo=v, gasPressed=False, brakePressed=False))
-  return ext.update(CC, CS, sm, 0.3, op_gas, pitch, 55.0, False, v)
-
-
-def test_pacing_gas_not_below_zero_downhill():
-  r = _pacing(-0.5, 0.3)  # 5 % downhill: 0.2 + pitch = -0.3
-  assert r.bp_long_used
-  assert r.gas == 0.0
-  assert not r.brake_actuate
-
-
-def test_pacing_gas_cap_rises_uphill():
-  assert _pacing(0.5, 1.0).gas == pytest.approx(0.7)
 
 
 @pytest.mark.parametrize("button", ["CcAslButtnSetIncPress", "CcAslButtnSetDecPress", "CcAsllButtnResPress"])

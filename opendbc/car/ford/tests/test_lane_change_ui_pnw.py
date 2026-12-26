@@ -200,7 +200,6 @@ def test_card_sends_the_models_lane_change(on, alpha_long, ext):
   msg.modelV2.meta.laneChangeDirection = 'right'
   ci.CC._latext_angle = ci.CC._latext = None
   setattr(ci.CC, ext, NS(model=msg.as_reader().modelV2, update_sm=lambda: None, ss=None))  # no lateral step on frame 1
-  ci.CC._longext = None
   ci.CC.frame = 1
   cc = structs.CarControl()
   cc.enabled = cc.latActive = True
@@ -235,7 +234,7 @@ def running_interface(frame=1):
   ci = make_interface()
   ci.update([(10_000_000, [(ADDR, bytes.fromhex(LIGHTNING_FRAME), 2)])])
   ci.CS.out.vEgo = ci.CS.out.vEgoRaw = 30.0
-  ci.CC._latext_angle = ci.CC._latext = ci.CC._longext = None
+  ci.CC._latext_angle = ci.CC._latext = None
   ci.CC._pcblend_enabled = False
   ci.CC.frame = frame
   return ci

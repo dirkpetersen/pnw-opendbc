@@ -12,7 +12,7 @@ hold:
      this and only testing #2 would miss a bug where the capability accidentally activates.
   2. The MECHANISM itself is correct when exercised directly (bypassing the gate by assigning
      ci.CC._latext_angle post-construction, exactly as fordsafety2pnw's own
-     test_ext_failures_fall_back_not_crash bypasses _longext/_latext) — full engaged loop at real
+     test_ext_failures_fall_back_not_crash bypasses _latext) — full engaged loop at real
      speeds/curvatures, asserting the angle path is actually ACTIVE (no silent-fallback false
      pass — the exact 2026-07-11 gap) and outputs are capnp-safe floats, plus the mandatory
      fault-injection fallback proof (inject a raising stub, assert the stock path resumes).

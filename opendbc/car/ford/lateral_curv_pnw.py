@@ -176,7 +176,7 @@ class LateralCurvExt:
 
   def __init__(self, CP):
     # SubMaster for model data, live parameters, and selfdrive state
-    self.sm = messaging.SubMaster(['modelV2', 'liveParameters', 'selfdriveState', 'radarState'])
+    self.sm = messaging.SubMaster(['modelV2', 'liveParameters', 'selfdriveState'])
     self.VM = VehicleModel(CP)
     self.model = None
     self._model_gate = FiniteModelGate()
@@ -295,7 +295,7 @@ class LateralCurvExt:
         pass  # key not registered in this tree — keep the BP default
 
   def update_sm(self):
-    """Update SubMaster and vehicle model. Called each frame before lateral/long update."""
+    """Update SubMaster and vehicle model. Called each frame before the lateral update."""
     self.sm.update(0)
 
     self.model = self._model_gate.step(self.sm, self.model)  # bp71items2pnw: drop NaN/inf/short frames and a dead modelV2
