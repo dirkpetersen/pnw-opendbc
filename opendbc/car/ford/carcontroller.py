@@ -136,21 +136,20 @@ def _regen_gas_bias(gas: float, cfg: dict) -> float:
   return min(bias, max(0.0, -gas))
 
 
-def motor_first_brake_bit(brake: bool, request: float, accel_pitch_compensated: float | None, regen_cap: float, v_ego: float) -> tuple[bool, float]:
+def motor_first_brake_bit(brake: bool, request: float, accel_pitch_compensated: float, regen_cap: float, v_ego: float) -> tuple[bool, float]:
   """brakelamp2pnw: brake bit only when we really brake, or when the motor cannot do it. Returns (bit, threshold in m/s^2).
-  accel_pitch_compensated None = slope unknown. regen_cap: CarState.regen_cap. With regen_cap 0 or a low speed T is 0, the stock threshold.
+  regen_cap: CarState.regen_cap. With regen_cap 0 or a low speed T is 0: the stock rule, and always the bit below -0.5.
   -0.43 is the lowest torque of the motor without the bit (-490 Nm) with our slope, which reads about 0.2 too much uphill: change both or
   none (drives/2026-12-26/lightning-impala-first-drive/WOBBLE_GEMINI.md, 5a)."""
-  if accel_pitch_compensated is None:
-    accel_pitch_compensated, threshold = request, 0.0
-  else:
-    threshold = max(-0.43, 0.5 * regen_cap / 1500.) * float(np.interp(v_ego, [2., 5.], [0., 1.]))
+  threshold = max(-0.43, 0.5 * regen_cap / 1500.) * float(np.interp(v_ego, [2., 5.], [0., 1.]))
   if request < CarControllerParams.MIN_GAS or accel_pitch_compensated < threshold:
     brake = True
-  elif accel_pitch_compensated > threshold + 0.3 and request > -0.3:
+  elif accel_pitch_compensated > 0.3 or (accel_pitch_compensated > threshold + 0.3 and request > -0.3):  # > 0.3: uphill, as stock
     brake = False
   return brake, threshold
 
+
+MOTOR_FIRST_LOG_FRAMES = int(10. / DT_CTRL)  # brakelamp2pnw: at most one line per 10 s about a fault
 
 LKA_LC_ENGAGED = (2, 3)  # lkafwd2pnw: LatCtlSte_D_Stat ContLatControlInProgress, RampOut
 # lkafwd2pnw: 250 ms at 100 Hz of camera frames on bus 2 with none forwarded to bus 0, counted once the last echo is
@@ -205,8 +204,9 @@ class CarController(CarControllerBase):
     self._motor_first_wanted = False  # the toggle FordSmootherBrakeLights, read at 1 Hz
     self._motor_first = False         # the rule in force: it follows the toggle when the brake bit does not change by it
     self._motor_first_gas_off = False
-    self._motor_first_err_logged = False
-    self._motor_first_slope_logged = False
+    self._motor_first_err_frame = -MOTOR_FIRST_LOG_FRAMES
+    self._motor_first_why = ""        # the last logged reason for the stock thresholds
+    self._motor_first_why_frame = -MOTOR_FIRST_LOG_FRAMES
     self._motor_first_tele: dict = {}
     self._truck_bars_last = None     # the camera's (gap, bars) of the last frame
     self._gap_published = None       # the last gap setting given to FordLatStatus
@@ -535,27 +535,27 @@ class CarController(CarControllerBase):
       return False
 
   def _read_motor_first(self) -> None:
-    """brakelamp2pnw: toggle FordSmootherBrakeLights, opt-in. Unreadable: the last value stays (before any: OFF), logged once per episode."""
+    """brakelamp2pnw: toggle FordSmootherBrakeLights, opt-in. Unreadable: the last value stays (before any: OFF), logged every 10 s."""
     try:
       from openpilot.common.params import Params
       on = Params().get("FordSmootherBrakeLights")   # not get_bool: it hides a missing or empty file
-      if on is None:
-        raise OSError("empty or missing")   # manager writes the default at every start
-      self._motor_first_wanted = bool(on)
-      self._motor_first_err_logged = False
+      if not isinstance(on, bool):   # None = empty or missing: manager writes the default at every start
+        raise TypeError(f"not a bool: {on!r}")
+      self._motor_first_wanted = on
     except Exception:
-      if not self._motor_first_err_logged:
-        self._motor_first_err_logged = True
+      if self.frame - self._motor_first_err_frame >= MOTOR_FIRST_LOG_FRAMES:
+        self._motor_first_err_frame = self.frame
         carlog.exception(f"brakelamp2pnw: FordSmootherBrakeLights unreadable, it stays {'ON' if self._motor_first_wanted else 'OFF'}")
 
-  def _motor_first_step(self, CC, CS, brake_last: bool, accel_pitch_compensated: float, gas: float, st_gas: float) -> float:
+  def _motor_first_step(self, CC, CS, brake_last: bool, accel: float, accel_pitch_compensated: float, gas: float,
+                        st_gas: float) -> float:
     """brakelamp2pnw: sets self.brake_request (it holds the stock rule's bit) and returns the gas to send. Toggle OFF: changes neither."""
-    request = CC.actuators.accel
-    slope_known = len(CC.orientationNED) == 3 and math.isfinite(accel_pitch_compensated)
-    if CC.longActive and slope_known == self._motor_first_slope_logged:
-      self._motor_first_slope_logged = not slope_known
-      carlog.warning(f"brakelamp2pnw: slope {'known again' if slope_known else 'unknown: stock brake threshold without slope'}")
-    brake, threshold = motor_first_brake_bit(brake_last, request, accel_pitch_compensated if slope_known else None, CS.regen_cap, CS.out.vEgo)
+    request, regen_cap, v_ego, why = CC.actuators.accel, CS.regen_cap, CS.out.vEgo, CS.regen_cap_why
+    if not math.isfinite(v_ego):
+      v_ego, why = 0., "speed unknown"
+    if len(CC.orientationNED) != 3 or not math.isfinite(accel_pitch_compensated):
+      accel_pitch_compensated, regen_cap, why = accel, 0., "slope unknown"
+    brake, threshold = motor_first_brake_bit(brake_last, request, accel_pitch_compensated, regen_cap, v_ego)
     brake = brake and CC.longActive
 
     # a switch must not drop the bit in the middle of a braking: only when both rules want the same, or without a slow-down request
@@ -565,6 +565,9 @@ class CarController(CarControllerBase):
 
     if self._motor_first:
       self.brake_request = brake
+      if CC.longActive and why != self._motor_first_why and self.frame - self._motor_first_why_frame >= MOTOR_FIRST_LOG_FRAMES:
+        self._motor_first_why, self._motor_first_why_frame = why, self.frame
+        carlog.warning(f"brakelamp2pnw: {why + ': stock brake thresholds' if why else 'all inputs valid again'}")
     # never drive against the brakes, as Ford's ACC; with a gap, so that the gas cannot jump. No regen bias here: it adds to the fight
     self._motor_first_gas_off = self._motor_first and brake and request < (0. if self._motor_first_gas_off else -0.2)
     self._motor_first_tele = {"blOn": self._motor_first, "blBit": self.brake_request, "blCap": round(CS.regen_cap), "blT": round(threshold, 3)}
@@ -1014,7 +1017,7 @@ class CarController(CarControllerBase):
       # TODO: look into using the actuators packet to send the desired speed
       st_gas = gas + (_regen_gas_bias(gas, self._regen_cfg) if CC.longActive else 0.0)
       if self._motor_first_capable:
-        st_gas = self._motor_first_step(CC, CS, brake_last, accel_pitch_compensated, gas, st_gas)
+        st_gas = self._motor_first_step(CC, CS, brake_last, accel, accel_pitch_compensated, gas, st_gas)
       can_sends.append(fordcan.create_acc_msg(self.packer, self.CAN, CC.longActive, st_gas, accel, stopping, self.brake_request, v_ego_kph=V_CRUISE_MAX))
 
       self.accel = accel

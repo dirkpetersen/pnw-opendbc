@@ -4,6 +4,7 @@ The rule and its replay: workbench drives/2026-12-26/lightning-impala-first-driv
 test_hwybrake_pnw.py reads the ACCDATA bytes of the real CarController.update and offers each one to the real panda safety.
 """
 import importlib.util
+import json
 import math
 import sys
 import types
@@ -41,7 +42,7 @@ def make(monkeypatch):
     assert cc._motor_first_capable
     cc._read_motor_first = lambda: None
     cc._motor_first_wanted = cc._motor_first = on   # as after a start with openpilot off
-    truck.ci.CS.regen_cap = cap
+    truck.ci.CS.regen_cap, truck.ci.CS.regen_cap_why = cap, ""
     return truck
   return _make
 
@@ -65,7 +66,8 @@ def road(seed, n=1500):
   (False, -0.1, -0.4, FULL, 20., True, -0.43),      # downhill: the motor is too weak
   (True, -0.14, 0., FULL, 20., True, -0.43),
   (True, -0.12, 0., FULL, 20., False, -0.43),
-  (True, -0.31, 1., FULL, 20., True, -0.43),        # never released below -0.3
+  (True, -0.31, 0.5, FULL, 20., True, -0.43),       # below -0.3 released only where the stock rule does it too
+  (True, -0.31, 1., FULL, 20., False, -0.43),       # uphill the truck needs drive
   (True, -0.29, 1., FULL, 20., False, -0.43),
   (False, -0.05, 0., 0., 20., True, 0.),            # no motor data: the stock thresholds
   (True, 0.29, 0., 0., 20., True, 0.),
@@ -107,6 +109,18 @@ def test_light_slowing_is_for_the_motor_alone_without_the_regen_bias(make):
   assert (stock.brake, stock.precharge) == (1, 1) and stock.gas > -0.2   # the bias
 
 
+def test_uphill_the_bit_goes_and_the_drive_torque_comes_back_as_stock(make):
+  up = pitch_of(1.)
+  new, stock = make(), make(on=False)
+  for truck in (new, stock):
+    truck.run(-0.6, [20.] * 60, up)
+  assert new.ci.CC.brake_request   # below -0.5 always
+  for request in (-0.45, -0.35, -0.6, -0.35):
+    n, s = (truck.run(request, [20.] * 40, up) for truck in (new, stock))
+    if request > -0.5:
+      assert all(m.brake == 0 for m in n + s) and n[-1].gas == pytest.approx(request, abs=0.006)
+
+
 def test_gas_is_cut_under_the_brake_bit_with_a_gap(make):
   """downhill, the bit stays on"""
   truck, down = make(), pitch_of(-1.)
@@ -135,7 +149,7 @@ def test_no_brake_bit_and_no_gas_while_openpilot_does_not_drive_the_pedals(make)
   cc, step = truck.ci.CC, truck.ci.CC._motor_first_step
   off = SimpleNamespace(longActive=False, orientationNED=[0., 0., 0.], actuators=SimpleNamespace(accel=-1.))
   cc.brake_request = False   # what the stock rule says
-  assert step(off, truck.ci.CS, True, -1., -5., -5.) == -5. and cc.brake_request is False
+  assert step(off, truck.ci.CS, True, -1., -1., -5., -5.) == -5. and cc.brake_request is False
 
 
 @pytest.mark.parametrize("seed", range(3))
@@ -195,18 +209,44 @@ def test_a_light_braking_keeps_the_rule_until_it_ends(make):
 
 # --- input that is missing or not a number
 
-@pytest.mark.parametrize("ned", [[], [0., float("nan"), 0.]])
-def test_unknown_slope_gives_the_stock_threshold(make, ned):
-  truck = make()
-  step = truck.ci.CC._motor_first_step
+NAN = float("nan")
 
-  def cc(request):
-    return SimpleNamespace(longActive=True, orientationNED=ned, actuators=SimpleNamespace(accel=request))
-  a = -0.1 if not ned else float("nan")
-  assert step(cc(-0.1), truck.ci.CS, False, a, -0.1, -0.1) == -0.1 and truck.ci.CC.brake_request is True
-  assert truck.ci.CC._motor_first_tele["blT"] == 0.
-  step(cc(-0.6), truck.ci.CS, False, a, -5., -5.)
-  assert truck.ci.CC.brake_request is True
+
+@pytest.mark.parametrize("ned,v", [([], 0.5), ([0., NAN, 0.], 0.5), ([], 20.), ([0., NAN, 0.], 20.), ([0., 0.1, 0.], NAN), ([0., -0.1, 0.], NAN)])
+def test_unknown_slope_or_speed_gives_the_stock_bit(make, ned, v):
+  """from accel, the value with creep compensation and rate limit that is sent, not from the request; a known slope still counts"""
+  cc = make().ci.CC
+  cs = SimpleNamespace(regen_cap=FULL, regen_cap_why="", out=SimpleNamespace(vEgo=v))
+  for was in (False, True):
+    for request, accel in ((0., -0.6), (0.05, -0.4), (-0.05, 0.93), (-0.05, 0.2), (-0.3, -0.3), (-0.45, -0.1), (0.4, 0.4)):
+      p = accel + math.sin(ned[1]) * ACCELERATION_DUE_TO_GRAVITY if ned else accel
+      cc.brake_request = stock = make_stock_bit(was, p if math.isfinite(p) else accel)
+      control = SimpleNamespace(longActive=True, orientationNED=ned, actuators=SimpleNamespace(accel=request))
+      cc._motor_first_step(control, cs, was, accel, p, request, request)
+      assert cc.brake_request is stock, (was, request, accel)
+      assert cc._motor_first_tele["blT"] == 0.
+      json.dumps(cc._motor_first_tele, allow_nan=False)
+    control.actuators.accel = -0.6
+    cc._motor_first_step(control, cs, was, 0.9, p, -5., -5.)
+    assert cc.brake_request is True   # below -0.5 always
+
+
+def test_unknown_slope_keeps_the_creep_braking(make):
+  """through the whole controller: request 0 at walking speed is -0.6 with the creep compensation"""
+  truck = make()
+  truck.run(1., [0.5] * 20, NAN)
+  m = truck.run(0., [0.5] * 60, NAN)[-1]
+  assert m.accel == pytest.approx(-0.6, abs=0.004) and (m.brake, m.precharge) == (1, 1)
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_fault_lines_are_10_s_apart_and_only_with_the_toggle_on(monkeypatch, make, on):
+  truck, frames = make(on), []
+  monkeypatch.setattr(cc_mod.carlog, "warning", lambda m, *a: frames.append(truck.ci.CC.frame) if "brakelamp2pnw" in m else None)
+  for i in range(1250):   # 25 s, a fault that comes and goes
+    truck.ci.CS.regen_cap_why = "" if i % 2 else "motor limit invalid"
+    truck.run(-0.1, [20.] * 2)
+  assert len(frames) == (3 if on else 0) and all(np.diff(frames) >= 1000)
 
 
 def can_frames(regen, drive):
@@ -222,30 +262,44 @@ def car(alpha_long=True):
   return ci
 
 
-@pytest.mark.parametrize("regen,drive,want", [
-  (-2868, 220, -3088.), (-204, 2844, -3048.), (-3076, -400, -3076.), (400, 0, 0.),
-  (16384, 0, 0.),       # Faulty
-  (-16380, 0, 0.),      # a frame of zeros
-  (-3076, 131068, 0.),  # an impossible drive request must not look like a strong motor
-  (None, 0, 0.), (-3076, None, 0.),
+@pytest.mark.parametrize("regen,want,known", [
+  (-3076, -3076., True), (-204, -204., True), (400, 0., True),
+  (16384, 0., False),    # Faulty
+  (-16380, 0., False),   # a frame of zeros
+  (None, 0., False),
 ])
-def test_regen_cap(regen, drive, want):
+def test_regen_cap(regen, want, known):
   ci = car()
-  ci.update([(10_000_000, can_frames(regen, drive))])
-  assert ci.CS.regen_cap == want
+  for i in range(1, 321):
+    ci.update([(i * 10_000_000, can_frames(regen, 0))])
+    assert ci.CS.regen_cap == max(want, -10. * i)
+  assert (ci.CS.regen_cap_why == "") is known
 
 
-def test_regen_cap_goes_to_zero_when_old_and_says_so_once(monkeypatch):
-  lines = []
-  monkeypatch.setattr(cs_mod.carlog, "error", lambda m, *a: lines.append(m))
-  monkeypatch.setattr(cs_mod.carlog, "warning", lambda m, *a: lines.append(m))
+def test_regen_cap_goes_to_zero_when_old():
   ci = car()
-  for i in range(1, 600):
+  for i in range(1, 900):
     t = i * 10_000_000
-    ci.update([(t, can_frames(-3076, 0) if i <= 300 or i > 500 else can_frames(None, 0))])
-    assert ci.CS.regen_cap == (-3076. if i <= 350 or i > 500 else 0.), i
-  lines = [x for x in lines if "brakelamp2pnw" in x]
-  assert len(lines) == 2 and "older" in lines[0] and "again" in lines[1]
+    ci.update([(t, can_frames(-3076, 0) if i <= 400 or i > 500 else can_frames(None, 0))])
+    assert ci.CS.regen_cap == (max(-3076., -10. * i) if i <= 410 else 0. if i <= 500 else max(-3076., -10. * (i - 500))), i
+    assert ("older" in ci.CS.regen_cap_why) == (410 < i <= 500)
+
+
+def test_the_drive_request_never_adds_motor_braking():
+  """full battery (the motor cannot slow): 0x167 follows the drive request or stays at 0, and 0x200 is late or stops"""
+  ci = car()
+  for i in range(1, 100):
+    ci.update([(i * 10_000_000, can_frames(3000, 3000) if i <= 30 else can_frames(0, 3000) if i <= 60 else can_frames(0, None))])
+    assert ci.CS.regen_cap == 0. and ci.CS.regen_cap_why == ""
+
+
+def test_a_weaker_motor_counts_at_once():
+  ci = car()
+  for i in range(1, 400):
+    ci.update([(i * 10_000_000, can_frames(-3076, 0))])
+  assert ci.CS.regen_cap == -3076.
+  ci.update([(4_000_000_000, can_frames(-300, 0))])
+  assert ci.CS.regen_cap == -300.
 
 
 def test_missing_messages_never_make_the_car_invalid():
@@ -257,7 +311,7 @@ def test_missing_messages_never_make_the_car_invalid():
   for name in cs_mod.CarState.REGEN_MSGS:
     state = cp.message_states[cp.dbc.name_to_msg[name].address]
     assert state.ignore_alive and state.valid(cp._last_update_nanos, False)
-  assert ci.CS.regen_cap == 0. and ci.CS._regen_cap_bad_logged
+  assert ci.CS.regen_cap == 0. and "missing" in ci.CS.regen_cap_why
   other = car(alpha_long=False)
   assert all(name not in other.can_parsers[k].vl for name in cs_mod.CarState.REGEN_MSGS for k in other.can_parsers)
 
@@ -281,11 +335,17 @@ def test_toggle_read(monkeypatch, make):
   assert cc._motor_first_wanted and cc._motor_first     # within 1 s, no restart
   for bad in (None, OSError("x")):
     store["FordSmootherBrakeLights"] = bad
+    lines.clear()
+    cc._motor_first_err_frame = -cc_mod.MOTOR_FIRST_LOG_FRAMES
     truck.run(0.5, [20.] * 300)
     assert cc._motor_first and len(lines) == 1 and "stays ON" in lines[0]
   store["FordSmootherBrakeLights"] = False
   truck.run(0.5, [20.] * 102)
   assert not cc._motor_first
+  for bad in (b"0", "0", "1", 1, None):   # only a real True turns it on
+    store["FordSmootherBrakeLights"] = bad
+    truck.run(0.5, [20.] * 102)
+    assert not cc._motor_first_wanted and not cc._motor_first
 
 
 def test_telemetry(make):
