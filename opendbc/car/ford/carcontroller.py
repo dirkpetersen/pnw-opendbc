@@ -136,6 +136,22 @@ def _regen_gas_bias(gas: float, cfg: dict) -> float:
   return min(bias, max(0.0, -gas))
 
 
+def motor_first_brake_bit(brake: bool, request: float, accel_pitch_compensated: float | None, regen_cap: float, v_ego: float) -> tuple[bool, float]:
+  """brakelamp2pnw: brake bit only when we really brake, or when the motor cannot do it. Returns (bit, threshold in m/s^2).
+  accel_pitch_compensated None = slope unknown. regen_cap: CarState.regen_cap. With regen_cap 0 or a low speed T is 0, the stock threshold.
+  -0.43 is the lowest torque of the motor without the bit (-490 Nm) with our slope, which reads about 0.2 too much uphill: change both or
+  none (drives/2026-12-26/lightning-impala-first-drive/WOBBLE_GEMINI.md, 5a)."""
+  if accel_pitch_compensated is None:
+    accel_pitch_compensated, threshold = request, 0.0
+  else:
+    threshold = max(-0.43, 0.5 * regen_cap / 1500.) * float(np.interp(v_ego, [2., 5.], [0., 1.]))
+  if request < CarControllerParams.MIN_GAS or accel_pitch_compensated < threshold:
+    brake = True
+  elif accel_pitch_compensated > threshold + 0.3 and request > -0.3:
+    brake = False
+  return brake, threshold
+
+
 LKA_LC_ENGAGED = (2, 3)  # lkafwd2pnw: LatCtlSte_D_Stat ContLatControlInProgress, RampOut
 # lkafwd2pnw: 250 ms at 100 Hz of camera frames on bus 2 with none forwarded to bus 0, counted once the last echo is
 # older than CarState.LKA_ECHO_MAX_AGE_NS (350 ms): own frame again about 0.6 s after the last one, under the PSCM's 1 s
@@ -185,6 +201,13 @@ class CarController(CarControllerBase):
     # (driver report 2026-07-11). Guarded imports: bare opendbc checkout -> blend off, pure stock.
     veh = PnwVehicle(CP)  # capability view — no fingerprint checks in feature code (driver directive)
     self._truck_gap = veh.truck_gap  # fordgap2pnw
+    self._motor_first_capable = veh.motor_first_braking  # brakelamp2pnw
+    self._motor_first_wanted = False  # the toggle FordSmootherBrakeLights, read at 1 Hz
+    self._motor_first = False         # the rule in force: it follows the toggle when the brake bit does not change by it
+    self._motor_first_gas_off = False
+    self._motor_first_err_logged = False
+    self._motor_first_slope_logged = False
+    self._motor_first_tele: dict = {}
     self._truck_bars_last = None     # the camera's (gap, bars) of the last frame
     self._gap_published = None       # the last gap setting given to FordLatStatus
 
@@ -510,6 +533,44 @@ class CarController(CarControllerBase):
         except Exception:
           pass   # rule2-ok: a broken logger must not kill card; the counter above still advances and the next call retries
       return False
+
+  def _read_motor_first(self) -> None:
+    """brakelamp2pnw: toggle FordSmootherBrakeLights, opt-in. Unreadable: the last value stays (before any: OFF), logged once per episode."""
+    try:
+      from openpilot.common.params import Params
+      on = Params().get("FordSmootherBrakeLights")   # not get_bool: it hides a missing or empty file
+      if on is None:
+        raise OSError("empty or missing")   # manager writes the default at every start
+      self._motor_first_wanted = bool(on)
+      self._motor_first_err_logged = False
+    except Exception:
+      if not self._motor_first_err_logged:
+        self._motor_first_err_logged = True
+        carlog.exception(f"brakelamp2pnw: FordSmootherBrakeLights unreadable, it stays {'ON' if self._motor_first_wanted else 'OFF'}")
+
+  def _motor_first_step(self, CC, CS, brake_last: bool, accel_pitch_compensated: float, gas: float, st_gas: float) -> float:
+    """brakelamp2pnw: sets self.brake_request (it holds the stock rule's bit) and returns the gas to send. Toggle OFF: changes neither."""
+    request = CC.actuators.accel
+    slope_known = len(CC.orientationNED) == 3 and math.isfinite(accel_pitch_compensated)
+    if CC.longActive and slope_known == self._motor_first_slope_logged:
+      self._motor_first_slope_logged = not slope_known
+      carlog.warning(f"brakelamp2pnw: slope {'known again' if slope_known else 'unknown: stock brake threshold without slope'}")
+    brake, threshold = motor_first_brake_bit(brake_last, request, accel_pitch_compensated if slope_known else None, CS.regen_cap, CS.out.vEgo)
+    brake = brake and CC.longActive
+
+    # a switch must not drop the bit in the middle of a braking: only when both rules want the same, or without a slow-down request
+    if self._motor_first != self._motor_first_wanted and (brake == self.brake_request or request > 0.):
+      self._motor_first = self._motor_first_wanted
+      carlog.warning(f"brakelamp2pnw: Smoother Brake Lights {'ON' if self._motor_first else 'OFF'}")
+
+    if self._motor_first:
+      self.brake_request = brake
+    # never drive against the brakes, as Ford's ACC; with a gap, so that the gas cannot jump. No regen bias here: it adds to the fight
+    self._motor_first_gas_off = self._motor_first and brake and request < (0. if self._motor_first_gas_off else -0.2)
+    self._motor_first_tele = {"blOn": self._motor_first, "blBit": self.brake_request, "blCap": round(CS.regen_cap), "blT": round(threshold, 3)}
+    if not self._motor_first:
+      return st_gas
+    return CarControllerParams.INACTIVE_GAS if self._motor_first_gas_off else gas
 
   def _make_ppo_armer(self):
     try:
@@ -933,6 +994,7 @@ class CarController(CarControllerBase):
         accel_due_to_pitch = math.sin(CC.orientationNED[1]) * ACCELERATION_DUE_TO_GRAVITY
 
       accel_pitch_compensated = accel + accel_due_to_pitch
+      brake_last = self.brake_request
       if accel_pitch_compensated > 0.3 or not CC.longActive:
         self.brake_request = False
       elif accel_pitch_compensated < 0.0:
@@ -944,11 +1006,15 @@ class CarController(CarControllerBase):
       # /data/pnw/regen.json takes effect without a rebuild (negligible I/O at 1 Hz).
       if (self.frame % 100) == 0:
         self._regen_cfg = _load_regen_config()
+        if self._motor_first_capable:
+          self._read_motor_first()
 
       # hwybrake2pnw: this ACC message at EVERY speed. self.accel starts the rate limit above, so it must stay the value
       # that limit produced: the removed BluePilot follow path set it to 0 above 50 mph and the truck never braked.
       # TODO: look into using the actuators packet to send the desired speed
       st_gas = gas + (_regen_gas_bias(gas, self._regen_cfg) if CC.longActive else 0.0)
+      if self._motor_first_capable:
+        st_gas = self._motor_first_step(CC, CS, brake_last, accel_pitch_compensated, gas, st_gas)
       can_sends.append(fordcan.create_acc_msg(self.packer, self.CAN, CC.longActive, st_gas, accel, stopping, self.brake_request, v_ego_kph=V_CRUISE_MAX))
 
       self.accel = accel
@@ -1030,7 +1096,8 @@ class CarController(CarControllerBase):
                 "angle" if self._latext_angle is not None else
                 "pc" if self._pcblend_enabled else "stock")
         self._latstat_params.put_nonblocking("FordLatStatus", {"mode": _mode, "ts": round(time.time(), 2),
-                                                                 "mono": time.monotonic(), "gap": CS.gap_setting})
+                                                                 "mono": time.monotonic(), "gap": CS.gap_setting,
+                                                                 **self._motor_first_tele})
         if self._latstat_err:
           carlog.warning(f"fordgap2pnw: FordLatStatus is published again after {self._latstat_err} failures")
           self._latstat_err = 0

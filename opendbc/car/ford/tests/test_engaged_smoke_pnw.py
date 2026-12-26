@@ -147,6 +147,34 @@ def test_oplong_smoke():
         assert type(getattr(na, field)) is float
 
 
+def test_oplong_smoother_brake_lights_smoke():
+  """brakelamp2pnw: the same sweep with the toggle ON; the new rule must really decide."""
+  if not HAVE_CEREAL:
+    pytest.skip("cereal not on PYTHONPATH")
+  ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1, alpha_long=True)
+  ci.update([])
+  ci.CC._read_motor_first = lambda: None
+  ci.CC._motor_first_wanted, ci.CS.regen_cap = True, -3076.
+  now, decided = 0, set()
+  for v_ego in [0.0, 5.0, 15.0, 31.0]:
+    _set_speed(ci, v_ego)
+    for accel in [0.5, 0.0, -0.3, -1.5, 0.5]:
+      cc = structs.CarControl()
+      cc.enabled = cc.latActive = cc.longActive = True
+      cc.orientationNED = [0., 0., 0.]
+      cc.actuators.curvature = 0.002
+      cc.actuators.accel = accel
+      cc = cc.as_reader()
+      for _ in range(FRAMES_PER_CASE):
+        na, _ = ci.apply(cc, now)
+        now += int(DT_CTRL * 1e9)
+      assert all(type(getattr(na, f)) is float for f in ("curvature", "accel", "gas"))
+      if v_ego >= 5.0:
+        decided.add((accel, ci.CC.brake_request, round(na.gas, 2)))
+  assert ci.CC._motor_first
+  assert decided == {(0.5, False, 0.5), (0.0, False, 0.0), (-0.3, False, -0.3), (-1.5, True, -5.0)}
+
+
 def test_ext_failures_fall_back_not_crash():
   """An injected failure in the lateral ext must fall back to the stock path, never raise out of apply()."""
   if not HAVE_CEREAL:

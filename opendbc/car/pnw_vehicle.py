@@ -88,6 +88,10 @@ class PnwVehicle:
     # gap button with openpilot longitudinal on (measured on the owner's truck only, 2026-12-25).
     self.truck_gap: bool = fp == "FORD_F_150_LIGHTNING_MK1" and self.op_long
 
+    # brakelamp2pnw: with openpilot longitudinal the motor slows alone while it can (toggle FordSmootherBrakeLights). The limits
+    # are measured on this truck only. Mirrors selfdrive/controls/lib/pnw_vehicle.py.
+    self.motor_first_braking: bool = fp == "FORD_F_150_LIGHTNING_MK1" and self.op_long
+
     # human-turn reset (fordlat_pnw.HumanTurnHold): flush commanded curvature during a sustained
     # manual turn so release ramps from ~0 (kills the post-override other-lane lurch)
     self.ht_reset: bool = fp == "FORD_F_150_LIGHTNING_MK1"

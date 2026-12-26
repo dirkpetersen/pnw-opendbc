@@ -40,6 +40,11 @@ class CarState(CarStateBase):
     # lkafwd2pnw: the camera sends Lane_Assist_Data1 (bus 2) but none left the panda on bus 0 (its echo, bus 128)
     self.lka_fwd_missing = False
     self._pscm_lc_wait_start_nanos: int | None = None
+    # brakelamp2pnw: Nm (0 or less) that the motor can slow with now, for carcontroller.py. 0 = unknown
+    self.regen_cap = 0.0
+    self._regen_cap_wanted = PnwVehicle(CP).motor_first_braking
+    self._regen_cap_start_nanos: int | None = None
+    self._regen_cap_bad_logged = False
     self.lane_change_disp_stock: dict | None = None  # lanechgui2pnw: the camera's LaneChange_Disp; None = never seen or stale
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
     if CP.transmissionType == TransmissionType.automatic:
@@ -112,6 +117,7 @@ class CarState(CarStateBase):
     self._sign_err = 0
 
   PSCM_LC_STATUS_MAX_AGE_NS = 150_000_000  # lkafwd2pnw: 5 frames of the 33 Hz status, as the panda (ford.h)
+  REGEN_CAP_MAX_AGE_NS = 500_000_000  # brakelamp2pnw
   PSCM_LC_MISSING_LOG_S = 2.0  # lkafwd2pnw: startup grace before "never received" is an error
   # lkafwd2pnw: Lane_Assist_Data1 is 33 Hz. Over the panda's hand-over hold (ford.h FORD_LKA_HOLD_FRAMES: 7 camera frames,
   # first forwarded frame after about 240 ms), and with LKA_FWD_CHECK_FRAMES under the PSCM's 1 s receive timeout
@@ -125,6 +131,34 @@ class CarState(CarStateBase):
     CAN batch, also while this bus is quiet; last_nonempty_nanos would freeze and keep a dead message 'fresh')."""
     ts = cp.ts_nanos[msg][sig]
     return ts != 0 and (cp._last_update_nanos - ts) <= max_age_ns
+
+  def _read_regen_cap(self, cp) -> float:
+    """brakelamp2pnw: 0x167 is the lowest wheel torque of the motor, given as the drive request (0x200) minus what the motor can
+    slow with. Missing, old or invalid (16384 = Faulty) data gives 0, which is the stock brake thresholds. Never makes canValid
+    false: ignore_alive, and indexed only after the `in` check (see _publish_car_gps)."""
+    why, cap = "", 0.0
+    if any(m not in cp.vl for m in self.REGEN_MSGS):
+      why = "not in the parser"
+    elif not (self._age_ok(cp, "VehicleOperatingModes", "PrplWhlRgenMn_Tq_Actl", self.REGEN_CAP_MAX_AGE_NS) and
+              self._age_ok(cp, "TorqueDataEngFlags", "PrplWhlTot_Tq_Rq", self.REGEN_CAP_MAX_AGE_NS)):
+      why = "missing or older than 0.5 s"
+    else:
+      regen_min, drive_rq = cp.vl["VehicleOperatingModes"]["PrplWhlRgenMn_Tq_Actl"], cp.vl["TorqueDataEngFlags"]["PrplWhlTot_Tq_Rq"]
+      if abs(regen_min) < 16380. and abs(drive_rq) < 16380.:  # the ends of the range of 0x167; an all-zero frame is outside
+        cap = min(regen_min - max(drive_rq, 0.), 0.)
+      else:
+        why = f"invalid ({regen_min:.0f}, {drive_rq:.0f} Nm)"
+    now = cp._last_update_nanos
+    if self._regen_cap_start_nanos is None and now != 0:
+      self._regen_cap_start_nanos = now
+    started = self._regen_cap_start_nanos is not None and now - self._regen_cap_start_nanos >= self.PSCM_LC_MISSING_LOG_S * 1e9
+    if bool(why) != self._regen_cap_bad_logged and (started or not why):
+      self._regen_cap_bad_logged = bool(why)
+      if why:
+        carlog.error(f"brakelamp2pnw: motor limit 0x167/0x200 {why}: stock brake thresholds")
+      else:
+        carlog.warning("brakelamp2pnw: motor limit 0x167/0x200 valid again")
+    return cap
 
   def _read_pscm_lc_state(self, cp) -> int | None:
     """lkafwd2pnw: LatCtlSte_D_Stat, or None while it was never received or is stale. The parser returns
@@ -306,6 +340,8 @@ class CarState(CarStateBase):
       *create_button_events(self.set_dec_button, prev_set_dec_button, {1: ButtonType.decelCruise}),
     ]
 
+    if self._regen_cap_wanted:
+      self.regen_cap = self._read_regen_cap(cp)
     self._read_pro_power(cp)
     self._publish_car_gps(cp)
     # everdrive2pnw: last, alongside the other two /dev/shm telemetry publishers, and AFTER every
@@ -666,6 +702,9 @@ class CarState(CarStateBase):
   # without them must not be rendered unusable over a body-comfort feature.
   PPO_MSGS = ("EffDrvModeData", "HEV_Powertrain_Data6")
 
+  # brakelamp2pnw: 0x167 and 0x200, what the motor can slow with. nan frequency for the same reason as GPS_MSGS.
+  REGEN_MSGS = ("VehicleOperatingModes", "TorqueDataEngFlags")
+
   # truckdecode2pnw: the camera's IPMA_Data2 (0x3D9) carries IsaVLimUnit_D_Rq, logged next to the cluster-unit decode
   # (_cluster_unit) as telemetry only (units2pnw: it does not follow the set-speed unit). It originates on bus 2 and
   # is relayed onto bus 0 with the TX flag (src 128; measured 1,000 frames per 60 s on src 2 and src 128), so only the
@@ -696,12 +735,14 @@ class CarState(CarStateBase):
       # UNDRIVEABLE by can_valid going False over a display box. Measured: lazy registration via
       # cp.vl["name"] is alive-checked and does exactly that.
       pt_msgs = [(m, float("nan")) for m in CarState.GPS_MSGS + CarState.PPO_MSGS + ENERGY_MSGS if m in known]
+      if PnwVehicle(CP).motor_first_braking:
+        pt_msgs += [(m, float("nan")) for m in CarState.REGEN_MSGS if m in known]
       if CP.flags & FordFlags.CANFD:
         cam_msgs = [(m, float("nan")) for m in CarState.UNIT_CAM_MSGS if m in known]
         pt_msgs += [(m, float("nan")) for m in CarState.CLUSTER_PT_MSGS if m in known]
     except Exception:
       # Rule 2 (Carbon 2026-12-21): GPS, Pro Power, energy, cluster and traffic-sign messages go dark for this drive
-      carlog.exception("get_can_parsers: DBC probe failed: GPS, Pro Power, energy, cluster speed and traffic-sign "
+      carlog.exception("get_can_parsers: DBC probe failed: GPS, Pro Power, energy, motor limit, cluster speed and traffic-sign "
                        + "messages are NOT registered for this drive")
       pt_msgs = []
       cam_msgs = []
