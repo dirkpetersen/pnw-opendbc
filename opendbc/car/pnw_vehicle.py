@@ -83,6 +83,11 @@ class PnwVehicle:
     # rlogs. The Tesla is the legacy (Raven) carstate path; mirrors selfdrive/controls/lib/pnw_vehicle.py.
     self.battery_status: bool = fp in ("FORD_F_150_LIGHTNING_MK1", "TESLA_MODEL_S_HW3")
 
+    # fordgap2pnw: with openpilot longitudinal the truck's own gap setting (ACCDATA_3 from the camera, 1 to 4) is the one
+    # setting: the cluster keeps the camera's bars. Mirrors selfdrive/controls/lib/pnw_vehicle.py. The camera follows the
+    # gap button with openpilot longitudinal on (measured on the owner's truck only, 2026-12-25).
+    self.truck_gap: bool = fp == "FORD_F_150_LIGHTNING_MK1" and self.op_long
+
     # human-turn reset (fordlat_pnw.HumanTurnHold): flush commanded curvature during a sustained
     # manual turn so release ramps from ~0 (kills the post-override other-lane lurch)
     self.ht_reset: bool = fp == "FORD_F_150_LIGHTNING_MK1"

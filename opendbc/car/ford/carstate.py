@@ -27,6 +27,8 @@ UNIT_LOG_S = 10.0
 # (drives/2026-09-24/ford-tsr-measure). A value older than this is not the current sign.
 SIGN_STALE_S = 2.0
 SignStatus = structs.CarState.CruiseState.SpeedLimitSignStatus
+# fordgap2pnw: the camera sends ACCDATA_3 at 5 to 10 Hz; an older gap setting is not a current one
+GAP_MAX_AGE_NS = 2_000_000_000
 
 
 class CarState(CarStateBase):
@@ -43,6 +45,7 @@ class CarState(CarStateBase):
       self.shifter_values = can_define.dv["PowertrainData_10"]["TrnRng_D_Rq"]
 
     self.distance_button = 0
+    self.gap_setting: int | None = None  # fordgap2pnw: the truck's own gap setting (1 to 4), None = no valid value
     self.lc_button = 0
     # onebutton2pnw: the ACC master ON/OFF button on the wheel. Surfaced as a mainCruise button
     # event because openpilot cannot infer the press from CcStat_D_Actl alone -- see the rising-edge
@@ -267,6 +270,9 @@ class CarState(CarStateBase):
     self.buttons_stock_values = cp.vl["Steering_Data_FD1"]
     # Stock values from IPMA so that we can retain some stock functionality
     self.acc_tja_status_stock_values = cp_cam.vl["ACCDATA_3"]
+    # fordgap2pnw: carcontroller.py publishes it. Not in carState, and it never makes carState invalid.
+    gap = int(cp_cam.vl["ACCDATA_3"]["AccTGap_D_Dsply"])
+    self.gap_setting = gap if 1 <= gap <= 4 and self._age_ok(cp_cam, "ACCDATA_3", "AccTGap_D_Dsply", GAP_MAX_AGE_NS) else None
     self.lkas_status_stock_values = cp_cam.vl["IPMA_Data"]
     # lanechgui2pnw: indexed only after the `in` check, which never registers (see _publish_car_gps)
     self.lane_change_disp_stock = None

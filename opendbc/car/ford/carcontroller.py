@@ -175,6 +175,7 @@ class CarController(CarControllerBase):
     self.steer_alert_last = False
     self.lead_distance_bars_last = None
     self.distance_bar_frame = 0
+    self._latstat_err = 0  # fordgap2pnw: failed FordLatStatus publishes
 
     # fordlat2pnw: predicted-curvature blend for the F-150 Lightning — port of BluePilot's
     # (alan-polk) pc_blend mechanism, CURVATURE-SIGNAL-ONLY so it stays entirely within stock Ford
@@ -183,6 +184,7 @@ class CarController(CarControllerBase):
     # earlier on turn exit — fixes the post-curve wind-up that threw the truck left onto straights
     # (driver report 2026-07-11). Guarded imports: bare opendbc checkout -> blend off, pure stock.
     veh = PnwVehicle(CP)  # capability view — no fingerprint checks in feature code (driver directive)
+    self._truck_gap = veh.truck_gap  # fordgap2pnw
 
     # fordsafety2pnw: BluePilot's (alan-polk) full 4-signal lateral control (LateralCurvExt).
     # REQUIRES the matching 4-signal ford.h panda safety from this branch — with STOCK ford safety
@@ -972,11 +974,11 @@ class CarController(CarControllerBase):
           alert_type, hud_control, True, main_on, standstill)
         can_sends.append(fordcan_pnw.create_acc_ui_msg(self.packer, self.CAN, self.CP, main_on,
           CC.latActive, fcw_alert, standstill, hud_control, CS.acc_tja_status_stock_values,
-          True, send_ui, show_distance_bars, _tja_warn, _tja_msg))
+          True, send_ui, show_distance_bars, _tja_warn, _tja_msg, truck_gap=self._truck_gap))
       else:
         can_sends.append(fordcan.create_acc_ui_msg(self.packer, self.CAN, self.CP, main_on, CC.latActive,
                                                    fcw_alert, CS.out.cruiseState.standstill, show_distance_bars,
-                                                   hud_control, CS.acc_tja_status_stock_values))
+                                                   hud_control, CS.acc_tja_status_stock_values, truck_gap=self._truck_gap))
 
     # lanechgui2pnw: the panda blocks the camera's 0x4D6 only with the safety bit; without it openpilot sends none
     if self._lane_change_ui is not None:
@@ -1007,15 +1009,19 @@ class CarController(CarControllerBase):
     # owns lateral; "angle" = angle2pnw-faithful2 LateralAngleExt owns lateral; "pc" = predicted-
     # curvature blend fallback; "stock" = plain curvature. Display-only, fully guarded (a param
     # hiccup here must never touch the actuators returned above).
+    # fordgap2pnw: "gap" is the truck's own gap setting (1 to 4, None = no valid value). The planner follows it on the
+    # Lightning with openpilot longitudinal; it keeps its last gap, and says so, when this goes stale.
     if self._latstat_params is not None and (self.frame % 25) == 0:
       try:
         import time
         _mode = ("4sig" if self._latext is not None else
                 "angle" if self._latext_angle is not None else
                 "pc" if self._pcblend_enabled else "stock")
-        self._latstat_params.put_nonblocking("FordLatStatus", {"mode": _mode, "ts": round(time.time(), 2)})
+        self._latstat_params.put_nonblocking("FordLatStatus", {"mode": _mode, "ts": round(time.time(), 2), "gap": CS.gap_setting})
       except Exception:
-        pass
+        self._latstat_err += 1
+        if self._latstat_err == 1 or self._latstat_err % 1000 == 0:
+          carlog.exception("fordgap2pnw: FordLatStatus publish failed (%d so far), lateral mode and gap setting are stale", self._latstat_err)
 
     self.frame += 1
     return new_actuators, can_sends

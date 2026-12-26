@@ -169,7 +169,7 @@ def lkas_lines_not_steering(main_on: bool, hud_control, stock_values: dict) -> i
 
 
 def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw_alert: bool, standstill: bool,
-                      show_distance_bars: bool, hud_control, stock_values: dict):
+                      show_distance_bars: bool, hud_control, stock_values: dict, truck_gap: bool = False):
   """
   Creates a CAN message for the Ford IPC adaptive cruise, forward collision warning and traffic jam
   assist status.
@@ -232,12 +232,15 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
     values.update({
       "AccStopStat_D_Dsply": 2 if standstill else 0,              # Stopping status text
       "AccMsgTxt_D2_Rq": 0,                                       # ACC text
-      "AccTGap_B_Dsply": 1 if show_distance_bars else 0,          # Show time gap control UI
       "AccFllwMde_B_Dsply": 1 if hud_control.leadVisible else 0,  # Lead indicator
       "AccStopMde_B_Dsply": 1 if standstill else 0,
       "AccWarn_D_Dsply": 0,                                       # ACC warning
-      "AccTGap_D_Dsply": hud_control.leadDistanceBars,            # Time gap
     })
+    if not truck_gap:  # fordgap2pnw: else the camera's own setting and bars stay
+      values.update({
+        "AccTGap_B_Dsply": 1 if show_distance_bars else 0,        # Show time gap control UI
+        "AccTGap_D_Dsply": hud_control.leadDistanceBars,          # Time gap
+      })
 
   # Forwards FCW alert from IPMA
   if fcw_alert:

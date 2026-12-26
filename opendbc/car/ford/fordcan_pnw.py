@@ -180,7 +180,7 @@ def compute_dm_msg_values(alert_type, hud_control, send_hands_free_cluster_msg, 
 
 def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw_alert: bool,
                       standstill: bool, hud_control, stock_values: dict, send_hands_free_msg: bool,
-                      send_ui: bool, send_bars: bool, tja_warn: int, tja_msg: int):
+                      send_ui: bool, send_bars: bool, tja_warn: int, tja_msg: int, truck_gap: bool = False):
   """
   Creates a CAN message for the Ford IPC adaptive cruise, FCW and TJA status.
 
@@ -252,12 +252,15 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
     values.update({
       "AccStopStat_D_Dsply": 2 if standstill else 0,              # Stopping status text
       "AccMsgTxt_D2_Rq": 0,                                       # ACC text
-      "AccTGap_B_Dsply": 1 if send_bars else 0,                   # Show time gap control UI
       "AccFllwMde_B_Dsply": 1 if hud_control.leadVisible else 0,  # Lead indicator
       "AccStopMde_B_Dsply": 1 if standstill else 0,
       "AccWarn_D_Dsply": 0,                                        # ACC warning
-      "AccTGap_D_Dsply": hud_control.leadDistanceBars,            # Time gap
     })
+    if not truck_gap:  # fordgap2pnw: else the camera's own setting and bars stay
+      values.update({
+        "AccTGap_B_Dsply": 1 if send_bars else 0,                 # Show time gap control UI
+        "AccTGap_D_Dsply": hud_control.leadDistanceBars,          # Time gap
+      })
 
   # Forward FCW alert from IPMA
   if fcw_alert:
