@@ -3,12 +3,19 @@
 carstate.py reads it, carcontroller.py publishes it in FordLatStatus, and on the Lightning with openpilot longitudinal the
 cluster gets the camera's own setting and bars. The openpilot half is in selfdrive/controls/lib/tests/test_fordgap_pnw.py.
 """
+import itertools
+import sys
+import time
+import types
+
 import pytest
 
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.car_helpers import interfaces
+from opendbc.car.ford import fordcan, fordcan_pnw
+from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.values import CAR
 from opendbc.car.pnw_vehicle import PnwVehicle
 
@@ -73,6 +80,17 @@ def test_only_1_to_4_is_a_setting(raw):
   ci.update([(0, [])])
   ci.update([(10_000_000, frames(CANPacker(DBC), gap=raw))])
   assert ci.CS.gap_setting == (raw if raw in (1, 2, 3, 4) else None)
+  assert raw not in (1, 2, 3, 4) or type(ci.CS.gap_setting) is int
+
+
+@pytest.mark.parametrize("raw", [0, 5, 6, 7])
+def test_an_invalid_value_after_a_valid_one_is_no_setting(raw):
+  ci, packer = interface(), CANPacker(DBC)
+  assert ci.CS.gap_setting is None       # before the first CAN batch
+  ci.update([(0, [])])
+  for i, (gap, expected) in enumerate(((3, 3), (raw, None), (2, 2)), 1):
+    ci.update([(i * 100_000_000, frames(packer, gap=gap))])
+    assert ci.CS.gap_setting == expected
 
 
 def test_never_received_and_stale_are_no_setting():
@@ -82,10 +100,64 @@ def test_never_received_and_stale_are_no_setting():
   assert ci.CS.gap_setting is None
   ci.update([(20_000_000, frames(packer, gap=3))])
   assert ci.CS.gap_setting == 3
-  ci.update([(2_000_000_000, frames(packer))])
+  ci.update([(2_020_000_000, frames(packer))])     # exactly 2 s
   assert ci.CS.gap_setting == 3
-  ci.update([(2_100_000_000, frames(packer))])
+  ci.update([(2_030_000_000, frames(packer))])
   assert ci.CS.gap_setting is None
+
+
+@pytest.fixture
+def gap_log(mocker):
+  log = mocker.patch("opendbc.car.ford.carstate.carlog.warning")
+  return lambda: [c.args[0] for c in log.call_args_list if "fordgap2pnw" in c.args[0]]
+
+
+def run_gap(ci, start, stop, gap):
+  """10 Hz from start to stop (s), camera value `gap`, None = no frame."""
+  packer = CANPacker(DBC)
+  for i in range(round(start * 10), round(stop * 10)):
+    ci.update([(i * 100_000_000, frames(packer, gap=gap))])
+
+
+def test_a_bad_raw_value_is_logged_with_its_number(gap_log):
+  ci = interface()
+  run_gap(ci, 1, 2, 3)
+  assert gap_log() == []
+  run_gap(ci, 2, 2.2, 7)                 # 200 ms: between two publishes nobody else would see it
+  assert len(gap_log()) == 1 and "invalid value 7" in gap_log()[0]
+  run_gap(ci, 2.2, 20, 3)
+  assert len(gap_log()) == 2 and "valid again: 3" in gap_log()[1]
+
+
+def test_a_stale_frame_is_logged_with_its_reason(gap_log):
+  ci = interface()
+  run_gap(ci, 1, 2, 3)
+  run_gap(ci, 2, 10, None)
+  assert len(gap_log()) == 1 and "stale" in gap_log()[0]
+
+
+def test_a_never_received_frame_is_logged_only_after_10_s(gap_log):
+  ci = interface()
+  run_gap(ci, 1, 10, None)
+  assert gap_log() == []
+  run_gap(ci, 10, 30, None)
+  assert len(gap_log()) == 1 and "never received" in gap_log()[0]
+
+
+def test_a_flapping_value_makes_at_most_one_line_per_10_s_and_the_last_state_is_logged(gap_log):
+  ci = interface()
+  for i in range(300):
+    run_gap(ci, 1 + i / 10, 1.1 + i / 10, 3 if i % 2 else 0)
+  assert 2 <= len(gap_log()) <= 4
+  run_gap(ci, 31, 60, 5)
+  assert "invalid value 5" in gap_log()[-1]
+
+
+@pytest.mark.parametrize("platform,alpha_long", [(LIGHTNING, False), (CAR.FORD_F_150_MK14, True)])
+def test_no_log_where_nobody_uses_the_setting(platform, alpha_long, gap_log):
+  ci = interface(platform, alpha_long)
+  run_gap(ci, 1, 20, 0)
+  assert gap_log() == []
 
 
 def test_reading_it_adds_no_message_to_the_parsers():
@@ -121,17 +193,87 @@ def _acc_ui(ci, gap, show, bars, n=60):
   return out
 
 
+class _Latext:
+  """Stands in for the 4-signal path: with it the carcontroller uses the other builder (fordcan_pnw)."""
+  class ss:
+    alertType = ""
+  model = None
+
+  def update_sm(self):
+    pass
+
+  def update(self, *args):
+    return types.SimpleNamespace(apply_curvature=0.0, path_offset=0.0, path_angle=0.0, curvature_rate=0.0, ramp_type=0, precision_type=0)
+
+
 @pytest.mark.parametrize("gap", [1, 2, 3, 4])
 @pytest.mark.parametrize("show", [0, 1])
 @pytest.mark.parametrize("bp_ui", [False, True])
-def test_the_cluster_gets_the_trucks_own_bars(gap, show, bp_ui):
+def test_the_cluster_gets_the_trucks_own_bars(gap, show, bp_ui, mocker):
   ci = interface()
-  if bp_ui:  # the 4-signal path sends the other builder's frame (fordcan_pnw)
-    if ci.CC._latext is None:
-      pytest.skip("needs cereal: run from the pnw-pilot venv")
+  ci.CC._latext = _Latext() if bp_ui else None
+  build = mocker.spy(fordcan_pnw if bp_ui else fordcan, "create_acc_ui_msg")
+  assert set(_acc_ui(ci, gap, show, bars=2)) == {(gap, show)} and build.call_count >= 3
+
+
+# the 0x18a builders, directly: everything except the two gap signals must be the frame of before
+STOCK = {"HaDsply_No_Cs": 200, "HaDsply_No_Cnt": 5, "AccStopStat_D_Dsply": 1, "AccTrgDist2_D_Dsply": 9, "AccStopRes_B_Dsply": 1,
+         "TjaWarn_D_Rq": 2, "TjaMsgTxt_D_Dsply": 3, "IaccLamp_D_Rq": 2, "AccMsgTxt_D2_Rq": 4, "FcwDeny_B_Dsply": 1, "FcwMemStat_B_Actl": 1,
+         "AccTGap_B_Dsply": 1, "CadsAlignIncplt_B_Actl": 1, "AccFllwMde_B_Dsply": 1, "CadsRadrBlck_B_Actl": 1, "CmbbPostEvnt_B_Dsply": 1,
+         "AccStopMde_B_Dsply": 1, "FcwMemSens_D_Actl": 2, "FcwMsgTxt_D_Rq": 1, "AccWarn_D_Dsply": 2, "FcwVisblWarn_B_Rq": 0,
+         "FcwAudioWarn_B_Rq": 0, "AccTGap_D_Dsply": 4, "AccMemEnbl_B_RqDrv": 1, "FdaMem_B_Stat": 1, "Tja_D_Stat": 0}
+
+
+def _build(module, op_long, enabled, standstill, lead, fcw, **kw):
+  ci_cp = interface(alpha_long=op_long).CP
+  hud = structs.CarControl().hudControl
+  hud.leadDistanceBars, hud.leadVisible = 2, lead
+  packer = CANPacker(DBC)
+  if module is fordcan:
+    msg = fordcan.create_acc_ui_msg(packer, CanBus(ci_cp), ci_cp, True, enabled, fcw, standstill, True, hud, STOCK, **kw)
   else:
-    ci.CC._latext = None
-  assert set(_acc_ui(ci, gap, show, bars=2)) == {(gap, show)}
+    msg = fordcan_pnw.create_acc_ui_msg(packer, CanBus(ci_cp), ci_cp, True, enabled, fcw, standstill, hud, STOCK, True, False, True, 1, 2, **kw)
+  parser = CANParser(DBC, [("ACCDATA_3", float("nan"))], 0)
+  parser.update([(1, [msg])])
+  return dict(parser.vl["ACCDATA_3"])
+
+
+@pytest.mark.parametrize("module", [fordcan, fordcan_pnw])
+@pytest.mark.parametrize("op_long", [True, False])
+def test_only_the_two_gap_signals_of_0x18a_differ(module, op_long):
+  gap_signals = {"AccTGap_D_Dsply", "AccTGap_B_Dsply"}
+  for case in itertools.product([False, True], repeat=4):
+    before = _build(module, op_long, *case)                      # the default: every other caller
+    assert before == _build(module, op_long, *case, truck_gap=False)
+    now = _build(module, op_long, *case, truck_gap=True)
+    assert len(now) >= 24 and {k: v for k, v in now.items() if k not in gap_signals} == {k: v for k, v in before.items() if k not in gap_signals}
+    assert (now["AccTGap_D_Dsply"], now["AccTGap_B_Dsply"]) == (4, 1)
+    assert (before["AccTGap_D_Dsply"], before["AccTGap_B_Dsply"]) == ((2, 1) if op_long else (4, 1))
+    if op_long:                                                  # the values themselves, not only "the same as before"
+      enabled, standstill, lead, fcw = case
+      assert (now["AccStopStat_D_Dsply"], now["AccFllwMde_B_Dsply"], now["AccStopMde_B_Dsply"]) == (2 * standstill, lead, standstill)
+
+
+def _ui_frames(ci, changes, n):
+  """Frame numbers with a 0x18a. changes: {frame: (gap, show)} sent by the camera in that frame."""
+  packer, out = CANPacker(DBC), []
+  ci.update([(0, [])])
+  for i in range(n):
+    gap, show = changes.get(i, (None, 0))
+    ci.update([((i + 1) * 10_000_000, frames(packer, gap=gap, show=show))])
+    _, sends = ci.apply(structs.CarControl().as_reader(), (i + 1) * 10_000_000)
+    out += [i] * any(m[0] == 0x18a for m in sends)
+  return out
+
+
+def test_the_cluster_frame_goes_out_at_once_when_the_cameras_gap_or_bars_change():
+  ci = interface()
+  ci.CC._latext = None
+  assert _ui_frames(ci, {0: (1, 0), 7: (1, 1), 13: (4, 1), 25: (4, 1)}, 45) == [0, 7, 13, 20, 40]
+
+
+def test_another_ford_keeps_the_5_hz_of_the_cluster_frame():
+  assert _ui_frames(interface(CAR.FORD_F_150_MK14), {0: (1, 0), 7: (1, 1), 13: (4, 1)}, 45) == [0, 20, 40]
 
 
 def test_another_ford_with_openpilot_longitudinal_shows_openpilots_level():
@@ -156,13 +298,71 @@ class _Mem:
 def test_carcontroller_publishes_the_setting():
   ci = interface()
   ci.CC._latstat_params = mem = _Mem()
+  t0 = time.monotonic()
   _acc_ui(ci, gap=3, show=0, bars=2)
-  assert mem.put and all(k == "FordLatStatus" and v["gap"] == 3 and {"mode", "ts"} < set(v) for k, v in mem.put)
+  assert mem.put and all(k == "FordLatStatus" and v["gap"] == 3 and {"mode", "ts", "mono"} < set(v) for k, v in mem.put)
+  monos = [v["mono"] for _, v in mem.put]
+  assert t0 <= monos[0] and monos == sorted(monos) and monos[-1] <= time.monotonic()     # never rounded into the future
+  assert abs(mem.put[-1][1]["ts"] - time.time()) < 5                                     # wall clock, for the other readers
 
 
-def test_a_failed_publish_is_logged_once_and_changes_nothing(mocker):
-  log = mocker.patch("opendbc.car.ford.carcontroller.carlog.exception")
+def _published(ci, gaps, n):
+  """(frame, gap) of every publish. gaps: {frame: raw value} sent by the camera in that frame."""
+  ci.CC._latstat_params, packer, out = _Mem(), CANPacker(DBC), []
+  ci.update([(0, [])])
+  for i in range(n):
+    ci.update([((i + 1) * 10_000_000, frames(packer, gap=gaps.get(i)))])
+    before = len(ci.CC._latstat_params.put)
+    ci.apply(structs.CarControl().as_reader(), (i + 1) * 10_000_000)
+    out += [(i, v["gap"]) for _, v in ci.CC._latstat_params.put[before:]]
+  return out
+
+
+def test_a_new_setting_is_published_at_once_and_no_value_is_none():
+  assert _published(interface(), {3: 1, 30: 4, 60: 7}, 80) == [(0, None), (3, 1), (25, 1), (30, 4), (50, 4), (60, None), (75, None)]
+
+
+def test_another_ford_keeps_the_4_hz():
+  assert [f for f, _ in _published(interface(CAR.FORD_F_150_MK14), {3: 1, 30: 4}, 80)] == [0, 25, 50, 75]
+
+
+@pytest.fixture
+def cc_log(mocker):
+  logs = [mocker.patch(f"opendbc.car.ford.carcontroller.carlog.{level}") for level in ("exception", "warning")]
+  return lambda: [c.args[0] for log in logs for c in log.call_args_list if "FordLatStatus" in c.args[0]]
+
+
+def test_a_failed_publish_is_logged_and_changes_nothing(cc_log):
+  def run(fail):
+    ci = interface()
+    ci.CC._latstat_params = _Mem(fail)
+    return ci, _acc_ui(ci, gap=3, show=0, bars=2)
+  (ok, frames_ok), (bad, frames_bad) = run(False), run(True)
+  assert frames_ok == frames_bad and ok.CC.frame == bad.CC.frame == 59
+  assert len(cc_log()) == 1 and bad.CC._latstat_err >= 2
+  bad.CC._latstat_params.fail = False
+  _acc_ui(bad, gap=3, show=0, bars=2)
+  assert len(cc_log()) == 2 and "again" in cc_log()[-1] and bad.CC._latstat_err == 0
+  bad.CC._latstat_params.fail = True     # the next loss is said at once, not after 1000 failures
+  _acc_ui(bad, gap=3, show=0, bars=2)
+  assert sum("publish failed" in m for m in cc_log()) == 2
+
+
+def test_a_long_publish_failure_is_repeated_in_the_log(cc_log):
   ci = interface()
-  ci.CC._latstat_params = _Mem(fail=True)
+  ci.CC._latstat_params, ci.CC._latstat_err = _Mem(fail=True), 998
   _acc_ui(ci, gap=3, show=0, bars=2)
-  assert sum("fordgap2pnw" in c.args[0] for c in log.call_args_list) == 1 and ci.CC._latstat_err >= 2
+  assert ci.CC._latstat_err >= 1000 and len(cc_log()) == 1
+
+
+def test_a_store_that_does_not_open_is_logged(cc_log, monkeypatch):
+
+  def broken(path=None):
+    raise OSError("no shm")
+  monkeypatch.setitem(sys.modules, "openpilot", types.ModuleType("openpilot"))
+  monkeypatch.setitem(sys.modules, "openpilot.common", types.ModuleType("openpilot.common"))
+  mod = types.ModuleType("openpilot.common.params")
+  mod.Params = broken
+  monkeypatch.setitem(sys.modules, "openpilot.common.params", mod)
+  assert interface().CC._latstat_params is None
+  assert len(cc_log()) == 1 and "cannot open" in cc_log()[0]

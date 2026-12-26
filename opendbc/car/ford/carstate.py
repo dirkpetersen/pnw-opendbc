@@ -29,6 +29,7 @@ SIGN_STALE_S = 2.0
 SignStatus = structs.CarState.CruiseState.SpeedLimitSignStatus
 # fordgap2pnw: the camera sends ACCDATA_3 at 5 to 10 Hz; an older gap setting is not a current one
 GAP_MAX_AGE_NS = 2_000_000_000
+GAP_LOG_S = 10.0   # at most one log line per this time, and the wait before "never received" is logged
 
 
 class CarState(CarStateBase):
@@ -45,7 +46,12 @@ class CarState(CarStateBase):
       self.shifter_values = can_define.dv["PowertrainData_10"]["TrnRng_D_Rq"]
 
     self.distance_button = 0
-    self.gap_setting: int | None = None  # fordgap2pnw: the truck's own gap setting (1 to 4), None = no valid value
+    # fordgap2pnw: the truck's own gap setting (1 to 4), None = no valid value; the rest is for its log lines
+    self.gap_setting: int | None = None
+    self._truck_gap = PnwVehicle(CP).truck_gap
+    self._gap_start_nanos: int | None = None
+    self._gap_log_nanos: int | None = None
+    self._gap_why_logged = ""
     self.lc_button = 0
     # onebutton2pnw: the ACC master ON/OFF button on the wheel. Surfaced as a mainCruise button
     # event because openpilot cannot infer the press from CcStat_D_Actl alone -- see the rising-edge
@@ -271,8 +277,7 @@ class CarState(CarStateBase):
     # Stock values from IPMA so that we can retain some stock functionality
     self.acc_tja_status_stock_values = cp_cam.vl["ACCDATA_3"]
     # fordgap2pnw: carcontroller.py publishes it. Not in carState, and it never makes carState invalid.
-    gap = int(cp_cam.vl["ACCDATA_3"]["AccTGap_D_Dsply"])
-    self.gap_setting = gap if 1 <= gap <= 4 and self._age_ok(cp_cam, "ACCDATA_3", "AccTGap_D_Dsply", GAP_MAX_AGE_NS) else None
+    self.gap_setting = self._read_gap_setting(cp_cam)
     self.lkas_status_stock_values = cp_cam.vl["IPMA_Data"]
     # lanechgui2pnw: indexed only after the `in` check, which never registers (see _publish_car_gps)
     self.lane_change_disp_stock = None
@@ -308,6 +313,24 @@ class CarState(CarStateBase):
     if self._batt is not None:
       self._batt.update(cp)
     return ret
+
+  def _read_gap_setting(self, cp_cam) -> int | None:
+    """fordgap2pnw: 1 to 4, or None with the reason in the log (each change of the reason, at most one line per GAP_LOG_S)."""
+    raw = int(cp_cam.vl["ACCDATA_3"]["AccTGap_D_Dsply"])
+    if self._age_ok(cp_cam, "ACCDATA_3", "AccTGap_D_Dsply", GAP_MAX_AGE_NS):
+      why = "" if 1 <= raw <= 4 else f"invalid value {raw}"
+    else:
+      why = "never received" if cp_cam.ts_nanos["ACCDATA_3"]["AccTGap_D_Dsply"] == 0 else "stale"
+    now = cp_cam._last_update_nanos
+    if self._truck_gap and now != 0:     # only there somebody follows it
+      if self._gap_start_nanos is None:
+        self._gap_start_nanos = now
+      wait_from = self._gap_start_nanos if why == "never received" else self._gap_log_nanos
+      if why != self._gap_why_logged and (wait_from is None or now - wait_from >= GAP_LOG_S * 1e9):
+        self._gap_why_logged, self._gap_log_nanos = why, now
+        carlog.warning(f"fordgap2pnw: ACCDATA_3 AccTGap_D_Dsply {why}: no gap setting from the truck" if why else
+                       f"fordgap2pnw: ACCDATA_3 AccTGap_D_Dsply valid again: {raw}")
+    return None if why else raw
 
   def _gear_from_can(self, cp) -> structs.CarState.GearShifter:
     """gearunknown2pnw: the automatic's gear, or `unknown` until PowertrainData_10 has been received.

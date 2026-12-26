@@ -185,6 +185,8 @@ class CarController(CarControllerBase):
     # (driver report 2026-07-11). Guarded imports: bare opendbc checkout -> blend off, pure stock.
     veh = PnwVehicle(CP)  # capability view — no fingerprint checks in feature code (driver directive)
     self._truck_gap = veh.truck_gap  # fordgap2pnw
+    self._truck_bars_last = None     # the camera's (gap, bars) of the last frame
+    self._gap_published = None       # the last gap setting given to FordLatStatus
 
     # fordsafety2pnw: BluePilot's (alan-polk) full 4-signal lateral control (LateralCurvExt).
     # REQUIRES the matching 4-signal ford.h panda safety from this branch — with STOCK ford safety
@@ -259,13 +261,15 @@ class CarController(CarControllerBase):
     # fordlatui2pnw: publish which lateral path is live (4-signal / pc-blend / stock) so the UI
     # overlay can WARN if the alan-polk 4-signal path silently fell back to stock (e.g. LateralCurvExt
     # failed to construct). Independent /dev/shm handle — the 4-signal runs in BOTH Lightning long
-    # modes (not only when ICBM is enabled). Display-only; fully guarded so it can never affect control.
+    # modes (not only when ICBM is enabled). Not display-only: fordgap2pnw sends the truck's gap setting to the
+    # planner with it. Fully guarded so it can never stop the car controller.
     self._latstat_params = None
     try:
       from openpilot.common.params import Params as _P
       self._latstat_params = _P("/dev/shm/params")
     except Exception:
-      self._latstat_params = None
+      carlog.exception("fordgap2pnw: cannot open the mem-param store: no FordLatStatus, so the planner gets no gap setting " +
+                       "from the truck and the comma does not know the lateral mode")
 
     # icbm2pnw / speedadjust-exec2pnw: ONE generic stock-ACC button-management executor for the
     # F-150 Lightning (Tier 1, no op-long), gated on the car-agnostic `veh.button_management`
@@ -960,6 +964,11 @@ class CarController(CarControllerBase):
     if hud_control.leadDistanceBars != self.lead_distance_bars_last:
       send_ui = True
       self.distance_bar_frame = self.frame
+    # fordgap2pnw: the truck's own bars follow a press at once, not at the next 5 Hz frame
+    truck_bars = (CS.acc_tja_status_stock_values["AccTGap_D_Dsply"], CS.acc_tja_status_stock_values["AccTGap_B_Dsply"])
+    if self._truck_gap and truck_bars != self._truck_bars_last:
+      send_ui = True
+    self._truck_bars_last = truck_bars
 
     if (self.frame % CarControllerParams.ACC_UI_STEP) == 0 or send_ui:
       show_distance_bars = self.frame - self.distance_bar_frame < 400
@@ -1007,17 +1016,24 @@ class CarController(CarControllerBase):
 
     # fordlatui2pnw: ~4 Hz lateral-path status for the UI overlay. "4sig" = alan-polk LateralCurvExt
     # owns lateral; "angle" = angle2pnw-faithful2 LateralAngleExt owns lateral; "pc" = predicted-
-    # curvature blend fallback; "stock" = plain curvature. Display-only, fully guarded (a param
-    # hiccup here must never touch the actuators returned above).
-    # fordgap2pnw: "gap" is the truck's own gap setting (1 to 4, None = no valid value). The planner follows it on the
-    # Lightning with openpilot longitudinal; it keeps its last gap, and says so, when this goes stale.
-    if self._latstat_params is not None and (self.frame % 25) == 0:
+    # curvature blend fallback; "stock" = plain curvature. Fully guarded (a param hiccup here must
+    # never touch the actuators returned above).
+    # fordgap2pnw: "gap" is the truck's own gap setting (1 to 4, None = no valid value), sent at once when it changes. The
+    # planner FOLLOWS it on the Lightning with openpilot longitudinal. "mono" (not rounded, so never in the future) is its
+    # time stamp; "ts" is wall time, which steps when the clock is set, and stays for the display readers.
+    gap_changed = self._truck_gap and CS.gap_setting != self._gap_published
+    if self._latstat_params is not None and ((self.frame % 25) == 0 or gap_changed):
+      self._gap_published = CS.gap_setting   # also when the put fails: then the 4 Hz publish tries again
       try:
         import time
         _mode = ("4sig" if self._latext is not None else
                 "angle" if self._latext_angle is not None else
                 "pc" if self._pcblend_enabled else "stock")
-        self._latstat_params.put_nonblocking("FordLatStatus", {"mode": _mode, "ts": round(time.time(), 2), "gap": CS.gap_setting})
+        self._latstat_params.put_nonblocking("FordLatStatus", {"mode": _mode, "ts": round(time.time(), 2),
+                                                                 "mono": time.monotonic(), "gap": CS.gap_setting})
+        if self._latstat_err:
+          carlog.warning(f"fordgap2pnw: FordLatStatus is published again after {self._latstat_err} failures")
+          self._latstat_err = 0
       except Exception:
         self._latstat_err += 1
         if self._latstat_err == 1 or self._latstat_err % 1000 == 0:
