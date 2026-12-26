@@ -138,13 +138,14 @@ def _regen_gas_bias(gas: float, cfg: dict) -> float:
 
 def motor_first_brake_bit(brake: bool, request: float, accel_pitch_compensated: float, regen_cap: float, v_ego: float) -> tuple[bool, float]:
   """brakelamp2pnw: brake bit only when we really brake, or when the motor cannot do it. Returns (bit, threshold in m/s^2).
-  regen_cap: CarState.regen_cap. With regen_cap 0 or a low speed T is 0: the stock rule, and always the bit below -0.5.
+  regen_cap: CarState.regen_cap. With regen_cap 0 or a low speed T is 0, the stock threshold. Below -0.5 always the bit.
+  -0.35: the request has 0.058 rms of ripple (WHEELNOISE2PNW.md), about 0.16 from peak to peak, which must not switch the bit at -0.5.
   -0.43 is the lowest torque of the motor without the bit (-490 Nm) with our slope, which reads about 0.2 too much uphill: change both or
   none (drives/2026-12-26/lightning-impala-first-drive/WOBBLE_GEMINI.md, 5a)."""
   threshold = max(-0.43, 0.5 * regen_cap / 1500.) * float(np.interp(v_ego, [2., 5.], [0., 1.]))
   if request < CarControllerParams.MIN_GAS or accel_pitch_compensated < threshold:
     brake = True
-  elif accel_pitch_compensated > 0.3 or (accel_pitch_compensated > threshold + 0.3 and request > -0.3):  # > 0.3: uphill, as stock
+  elif (accel_pitch_compensated > 0.3 and request > -0.35) or (accel_pitch_compensated > threshold + 0.3 and request > -0.3):
     brake = False
   return brake, threshold
 
@@ -207,6 +208,7 @@ class CarController(CarControllerBase):
     self._motor_first_err_frame = -MOTOR_FIRST_LOG_FRAMES
     self._motor_first_why = ""        # the last logged reason for the stock thresholds
     self._motor_first_why_frame = -MOTOR_FIRST_LOG_FRAMES
+    self._motor_first_bad_frame = 0   # the last frame with a reason
     self._motor_first_tele: dict = {}
     self._truck_bars_last = None     # the camera's (gap, bars) of the last frame
     self._gap_published = None       # the last gap setting given to FordLatStatus
@@ -551,25 +553,31 @@ class CarController(CarControllerBase):
                         st_gas: float) -> float:
     """brakelamp2pnw: sets self.brake_request (it holds the stock rule's bit) and returns the gas to send. Toggle OFF: changes neither."""
     request, regen_cap, v_ego, why = CC.actuators.accel, CS.regen_cap, CS.out.vEgo, CS.regen_cap_why
-    if not math.isfinite(v_ego):
-      v_ego, why = 0., "speed unknown"
     if len(CC.orientationNED) != 3 or not math.isfinite(accel_pitch_compensated):
       accel_pitch_compensated, regen_cap, why = accel, 0., "slope unknown"
+    if not math.isfinite(v_ego):
+      v_ego, why = 0., "speed unknown"
     brake, threshold = motor_first_brake_bit(brake_last, request, accel_pitch_compensated, regen_cap, v_ego)
     brake = brake and CC.longActive
 
-    # a switch must not drop the bit in the middle of a braking: only when both rules want the same, or without a slow-down request
-    if self._motor_first != self._motor_first_wanted and (brake == self.brake_request or request > 0.):
+    # a switch must not drop the bit in the middle of a braking: only when both rules want the same, or when nothing asks for slowing
+    if self._motor_first != self._motor_first_wanted and (brake == self.brake_request or (request > 0. and accel_pitch_compensated > 0.)):
       self._motor_first = self._motor_first_wanted
       carlog.warning(f"brakelamp2pnw: Smoother Brake Lights {'ON' if self._motor_first else 'OFF'}")
 
     if self._motor_first:
       self.brake_request = brake
-      if CC.longActive and why != self._motor_first_why and self.frame - self._motor_first_why_frame >= MOTOR_FIRST_LOG_FRAMES:
+      if why:
+        self._motor_first_bad_frame = self.frame
+      # "valid again" only after 10 s without a fault
+      wait_from = self._motor_first_why_frame if why else self._motor_first_bad_frame
+      if CC.longActive and why != self._motor_first_why and self.frame - wait_from >= MOTOR_FIRST_LOG_FRAMES:
         self._motor_first_why, self._motor_first_why_frame = why, self.frame
         carlog.warning(f"brakelamp2pnw: {why + ': stock brake thresholds' if why else 'all inputs valid again'}")
     # never drive against the brakes, as Ford's ACC; with a gap, so that the gas cannot jump. No regen bias here: it adds to the fight
-    self._motor_first_gas_off = self._motor_first and brake and request < (0. if self._motor_first_gas_off else -0.2)
+    # uphill the truck needs drive torque also while it slows. Back at 0.2, as our slope reads about 0.2 too much uphill
+    request_max, pitch_max = (0., 0.2) if self._motor_first_gas_off else (-0.2, 0.)
+    self._motor_first_gas_off = self._motor_first and brake and request < request_max and accel_pitch_compensated < pitch_max
     self._motor_first_tele = {"blOn": self._motor_first, "blBit": self.brake_request, "blCap": round(CS.regen_cap), "blT": round(threshold, 3)}
     if not self._motor_first:
       return st_gas

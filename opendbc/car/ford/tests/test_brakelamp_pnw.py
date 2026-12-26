@@ -40,7 +40,6 @@ def make(monkeypatch):
     truck = Truck(monkeypatch, True)
     cc = truck.ci.CC
     assert cc._motor_first_capable
-    cc._read_motor_first = lambda: None
     cc._motor_first_wanted = cc._motor_first = on   # as after a start with openpilot off
     truck.ci.CS.regen_cap, truck.ci.CS.regen_cap_why = cap, ""
     return truck
@@ -67,7 +66,8 @@ def road(seed, n=1500):
   (True, -0.14, 0., FULL, 20., True, -0.43),
   (True, -0.12, 0., FULL, 20., False, -0.43),
   (True, -0.31, 0.5, FULL, 20., True, -0.43),       # below -0.3 released only where the stock rule does it too
-  (True, -0.31, 1., FULL, 20., False, -0.43),       # uphill the truck needs drive
+  (True, -0.34, 1., FULL, 20., False, -0.43),       # uphill the truck needs drive
+  (True, -0.36, 1., FULL, 20., True, -0.43),        # with a gap to -0.5
   (True, -0.29, 1., FULL, 20., False, -0.43),
   (False, -0.05, 0., 0., 20., True, 0.),            # no motor data: the stock thresholds
   (True, 0.29, 0., 0., 20., True, 0.),
@@ -109,16 +109,39 @@ def test_light_slowing_is_for_the_motor_alone_without_the_regen_bias(make):
   assert (stock.brake, stock.precharge) == (1, 1) and stock.gas > -0.2   # the bias
 
 
-def test_uphill_the_bit_goes_and_the_drive_torque_comes_back_as_stock(make):
+def test_uphill_the_bit_goes_and_the_drive_torque_comes_back(make):
   up = pitch_of(1.)
   new, stock = make(), make(on=False)
   for truck in (new, stock):
     truck.run(-0.6, [20.] * 60, up)
   assert new.ci.CC.brake_request   # below -0.5 always
-  for request in (-0.45, -0.35, -0.6, -0.35):
+  for request in (-0.45, -0.34, -0.6, -0.34, -0.6, -0.45):
     n, s = (truck.run(request, [20.] * 40, up) for truck in (new, stock))
-    if request > -0.5:
-      assert all(m.brake == 0 for m in n + s) and n[-1].gas == pytest.approx(request, abs=0.006)
+    assert all(m.brake == (request < -0.35) for m in n) and all(m.brake == 0 for m in s)
+    if request > -0.5:   # also under the bit: gravity alone slows more than asked
+      assert all(m.gas == pytest.approx(request, abs=0.006) for m in n)
+
+
+def test_the_gas_cut_ends_when_the_truck_needs_drive(make):
+  """2.5 % up with a motor that cannot slow: the bit stays until 0.3 with slope, the gas cut only until 0.2"""
+  truck, up = make(cap=0.), pitch_of(0.25)
+  assert truck.run(-0.35, [20.] * 40, up)[-1].gas == -5.
+  assert truck.run(-0.1, [20.] * 20, up)[-1].gas == -5.   # 0.15
+  m = truck.run(-0.03, [20.] * 20, up)[-1]                # 0.22
+  assert m.brake == 1 and m.gas == pytest.approx(-0.03, abs=0.006)
+
+
+@pytest.mark.parametrize("slope", [0., 1.])
+@pytest.mark.parametrize("dither", [0.01, 0.07])
+def test_a_request_that_dithers_around_minus_half_does_not_chatter(make, slope, dither):
+  """every ACC frame on the other side of -0.5, from an acceleration of 1 on (flat: 0.3 with slope is passed in the first 0.2 s)"""
+  def changes(truck):
+    out = truck.run(1., [20.] * 40, pitch_of(slope))[-1:]
+    for i in range(200):
+      out += truck.run(-0.5 + (dither if i % 2 else -dither), [20.] * 2, pitch_of(slope))
+    return [int(np.abs(np.diff(x)).sum()) for x in ([m.brake for m in out], [m.gas == -5. for m in out])]
+  (bit, gas), (stock_bit, stock_gas) = changes(make()), changes(make(on=False))
+  assert bit <= max(stock_bit, 1) and gas <= stock_gas   # 1: below -0.5 the bit comes always, uphill the stock rule never sets it
 
 
 def test_gas_is_cut_under_the_brake_bit_with_a_gap(make):
@@ -181,17 +204,25 @@ def test_a_switch_in_a_braking_does_not_drop_the_bit(make, first):
       cc._motor_first_wanted = not cc._motor_first_wanted
     for v in speeds[::2]:
       was, bit = cc._motor_first, cc.brake_request
-      m = truck.run(request, [v, v], pitch)[0]
-      stock = make_stock_bit(bit, m.accel + math.sin(pitch) * ACCELERATION_DUE_TO_GRAVITY)
+      truck.run(request, [v, v], pitch)
+      p = cc.accel + math.sin(pitch) * ACCELERATION_DUE_TO_GRAVITY
+      stock = make_stock_bit(bit, p)
       if cc._motor_first != was:
         changes += 1
-        new = motor_first_brake_bit(bit, request, m.accel + math.sin(pitch) * ACCELERATION_DUE_TO_GRAVITY, FULL, v)[0]
-        assert request > 0. or new == stock
+        assert (request > 0. and p > 0.) or motor_first_brake_bit(bit, request, p, FULL, v)[0] == stock
   assert changes > 20
 
 
 def make_stock_bit(bit, a):
   return False if a > 0.3 else True if a < 0. else bit
+
+
+def test_a_switch_downhill_waits_while_the_stock_rule_brakes(make):
+  """request above 0, but below 0 with the slope"""
+  truck = make(on=False)
+  assert truck.run(0.05, [20.] * 40, pitch_of(-0.15))[-1].brake == 1
+  truck.ci.CC._motor_first_wanted = True
+  assert all(m.brake == 1 for m in truck.run(0.05, [20.] * 40, pitch_of(-0.15))) and not truck.ci.CC._motor_first
 
 
 def test_a_light_braking_keeps_the_rule_until_it_ends(make):
@@ -214,7 +245,9 @@ NAN = float("nan")
 
 @pytest.mark.parametrize("ned,v", [([], 0.5), ([0., NAN, 0.], 0.5), ([], 20.), ([0., NAN, 0.], 20.), ([0., 0.1, 0.], NAN), ([0., -0.1, 0.], NAN)])
 def test_unknown_slope_or_speed_gives_the_stock_bit(make, ned, v):
-  """from accel, the value with creep compensation and rate limit that is sent, not from the request; a known slope still counts"""
+  """from accel, the value with creep compensation and rate limit that is sent, not from the request; a known slope still counts.
+  A speed that is not a number is checked in this step only: in the whole controller accel is then NaN and the message cannot be packed, as
+  with the stock rule. The speed is a 16 bit integer in CAN, so it does not happen in the truck."""
   cc = make().ci.CC
   cs = SimpleNamespace(regen_cap=FULL, regen_cap_why="", out=SimpleNamespace(vEgo=v))
   for was in (False, True):
@@ -229,6 +262,7 @@ def test_unknown_slope_or_speed_gives_the_stock_bit(make, ned, v):
     control.actuators.accel = -0.6
     cc._motor_first_step(control, cs, was, 0.9, p, -5., -5.)
     assert cc.brake_request is True   # below -0.5 always
+  assert cc._motor_first_why == ("speed unknown" if math.isnan(v) else "slope unknown")
 
 
 def test_unknown_slope_keeps_the_creep_braking(make):
@@ -241,12 +275,21 @@ def test_unknown_slope_keeps_the_creep_braking(make):
 
 @pytest.mark.parametrize("on", [False, True])
 def test_fault_lines_are_10_s_apart_and_only_with_the_toggle_on(monkeypatch, make, on):
-  truck, frames = make(on), []
-  monkeypatch.setattr(cc_mod.carlog, "warning", lambda m, *a: frames.append(truck.ci.CC.frame) if "brakelamp2pnw" in m else None)
+  truck, lines = make(on), []
+  monkeypatch.setattr(cc_mod.carlog, "warning", lambda m, *a: lines.append(m) if "brakelamp2pnw" in m else None)
   for i in range(1250):   # 25 s, a fault that comes and goes
     truck.ci.CS.regen_cap_why = "" if i % 2 else "motor limit invalid"
     truck.run(-0.1, [20.] * 2)
-  assert len(frames) == (3 if on else 0) and all(np.diff(frames) >= 1000)
+  assert len(lines) == on and all("motor limit invalid" in m for m in lines)   # never "valid again" while the fault comes back
+  truck.ci.CS.regen_cap_why = ""
+  truck.run(-0.1, [20.] * 990)
+  assert len(lines) == on
+  truck.run(-0.1, [20.] * 20)
+  assert len(lines) == 2 * on and (not on or "valid again" in lines[1])
+  for i in range(1250):   # and again: at most one line per 10 s
+    truck.ci.CS.regen_cap_why = f"fault {i}"
+    truck.run(-0.1, [20.] * 2)
+  assert len(lines) == (4 if on else 0)
 
 
 def can_frames(regen, drive):

@@ -44,6 +44,7 @@ class Truck:
     self.ci = CI(CI.get_params(LIGHTNING, gen_empty_fingerprint(), [], True, False, False))
     assert self.ci.CP.openpilotLongitudinalControl
     self.ci.update([])
+    self.ci.CC._read_motor_first = lambda: None  # brakelamp2pnw: not the param of the machine that runs the test
     assert (self.ci.CC._latext_angle is not None) == angle and (self.ci.CC._latext is not None) != angle  # no silent stock fallback
     self.lead, self.t, self.sent = LEADS["none"], 0., []
     if not angle:
