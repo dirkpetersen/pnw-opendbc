@@ -57,6 +57,8 @@ categories and justifications):
       is an EXTRA on-road-tuning path added on top of the faithful defaults, not a change to what
       those defaults are.
 """
+import math
+
 import numpy as np
 from numpy import clip, interp
 
@@ -731,6 +733,9 @@ class LateralAngleExt:
     self.curvature_factor = interp(abs(kappa_cmd), self._curvature_factor_bp, [self.low_gain_calc, self.high_gain_calc])
 
     path_angle_calc = kappa_cmd * v_ego * self.curvature_factor
+    # max(FORD_DBC_PATH_ANGLE_MIN, nan) below is full lock. Raise here, the caller falls back to the stock path
+    if not (math.isfinite(path_angle_calc) and math.isfinite(desired_curvature)):
+      raise ValueError(f"not finite: {path_angle_calc=} {desired_curvature=} {curvature_lookup_time=} {current_curvature=}")
     path_angle = path_angle_calc
 
     # PSCM authority limit clamp.

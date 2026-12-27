@@ -87,6 +87,21 @@ def test_brake_bit_still_decodes_alongside(canbus):
   assert cs.brakePressed and cs.yawRate == pytest.approx(0.05, abs=1e-6)
 
 
+def test_a_brake_status_that_is_no_pedal_state_ends_steering_too(canbus, monkeypatch):
+  """port0113: status 0 and 3 count as a brake press for the speed control, as in the panda, but must not keep or give back
+  steering as a real brake press may (steering only mode)"""
+  logged = []
+  monkeypatch.setattr("opendbc.car.tesla.carstate.carlog.error", logged.append)
+  monkeypatch.setattr("opendbc.car.tesla.carstate.next_steer_fault_temporary", lambda *_: (False, 0))  # no EPAS frames here
+  car = Car(CAR.TESLA_MODEL_S_HW3)
+  assert not car.cs.brakePressed and not car.cs.steerFaultTemporary, "no frame yet is no fault, the alive check handles it"
+  for status, brake, fault in ((1, False, False), (2, True, False), (0, True, True), (3, True, True), (1, False, False)):
+    for _ in range(3):
+      cs = car.tick(brake_frame(2000, brake_bits=status))
+    assert (cs.brakePressed, cs.steerFaultTemporary) == (brake, fault), status
+  assert len([line for line in logged if "brake pedal status" in line]) == 2
+
+
 @pytest.mark.parametrize("frame", [REAL_LEFT, REAL_RIGHT], ids=["left", "right"])
 def test_sign_on_real_frames(canbus, frame):
   """POSITIVE = LEFT, the convention controlsd's kActl expects (Ford's VehYaw_W_Actl is positive on a left-hander).

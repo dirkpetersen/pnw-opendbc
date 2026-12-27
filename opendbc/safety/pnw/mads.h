@@ -28,9 +28,11 @@ static void mads_exit_controls(uint32_t reason) {
     safety.mads.current_disengage.pending_reasons |= reason;
   }
 
+  // also a request that waits for the brake release (pause mode)
+  safety.mads.controls_requested_lateral = false;
+
   if (safety.controls_allowed_lateral) {
     safety.mads.current_disengage.active_reason = reason;
-    safety.mads.controls_requested_lateral = false;
     safety.controls_allowed_lateral = false;
   }
 }
@@ -79,6 +81,9 @@ static void mads_update_control_state(void) {
     } else if (brake_rising &&
                (safety.mads.current_disengage.active_reason == MADS_DISENGAGE_REASON_OP_DISENGAGE) &&
                (safety.mads.current_disengage.pending_reasons == MADS_DISENGAGE_REASON_OP_DISENGAGE)) {
+      // it was the brake: pause mode restores lateral at its release
+      safety.mads.current_disengage.active_reason = MADS_DISENGAGE_REASON_BRAKE;
+      safety.mads.current_disengage.pending_reasons = MADS_DISENGAGE_REASON_BRAKE;
       safety.mads.controls_requested_lateral = true;
       safety.mads.op_disengage_pending = false;
     } else {
@@ -147,7 +152,8 @@ static void mads_init(uint32_t alt_exp) {
   safety.controls_allowed_lateral = false;
   safety.mads.system_enabled = GET_FLAG(alt_exp, ALT_EXP_ENABLE_MADS);
   safety.mads.disengage_lateral_on_brake = GET_FLAG(alt_exp, ALT_EXP_MADS_DISENGAGE_LATERAL_ON_BRAKE);
-  safety.mads.pause_lateral_on_brake = GET_FLAG(alt_exp, ALT_EXP_MADS_PAUSE_LATERAL_ON_BRAKE);
+  // the strict mode wins if both bits are set
+  safety.mads.pause_lateral_on_brake = GET_FLAG(alt_exp, ALT_EXP_MADS_PAUSE_LATERAL_ON_BRAKE) && !safety.mads.disengage_lateral_on_brake;
 }
 
 #endif  // SAFETY_PNW_MADS_H

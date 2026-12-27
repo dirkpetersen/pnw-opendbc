@@ -158,6 +158,31 @@ class MadsLateralOnBrakeTestBase(abc.ABC):
     self._mads_brake(False)
     self.assertFalse(self.safety.get_controls_allowed_lateral())
 
+  def test_mads_pause_mode_disengage_drops_a_waiting_request(self):
+    """Engaged with the brake held (standstill): the request waits for the release, another disengage ends it"""
+    for main_off in (False, True):
+      with self.subTest(main_off=main_off):
+        self._mads_apply(True, MadsSteeringModeOnBrake.PAUSE)
+        self._mads_brake(True)
+        self.safety.set_controls_allowed(True)
+        self._mads_brake(True)
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        if main_off:
+          self.safety.set_acc_main_on(True)
+          self.safety.set_acc_main_on(False)
+        self._mads_brake(False)
+        self.assertEqual(not main_off, self.safety.get_controls_allowed_lateral())
+
+  def test_mads_disengage_mode_wins_over_pause_mode(self):
+    exp = ALTERNATIVE_EXPERIENCE  # set_mads_params never sets both bits
+    self.safety.set_alternative_experience(exp.ENABLE_MADS | exp.MADS_DISENGAGE_LATERAL_ON_BRAKE | exp.MADS_PAUSE_LATERAL_ON_BRAKE)
+    self._mads_reinit_safety_mode()
+    self._mads_engage()
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self._mads_brake(True)
+    self._mads_brake(False)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+
   def test_mads_cancel_drops_lateral(self):
     """pnw addition beyond upstream: openpilot losing controls for a NON-brake reason (a CANCEL
     press, a fault, anything) also ends lateral authority. Without this the panda would keep
@@ -466,6 +491,15 @@ class MadsLateralOnBrakeTestBase(abc.ABC):
     self.assertTrue(self.safety.get_controls_allowed_lateral(),
                     "a brake inside MADS_BRAKE_RELATCH_US must restore lateral")
     self.assertTrue(self._mads_lateral_tx())
+
+  def test_mads_late_brake_in_pause_mode_restores_at_the_release(self):
+    self._mads_apply(True, MadsSteeringModeOnBrake.PAUSE)
+    self._mads_engage()
+    self._mads_disengage_no_brake()
+    self._mads_brake(True)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._mads_brake(False)
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
 
   def test_mads_cancel_without_brake_stays_off(self):
     """A CANCEL press with NO brake must never re-latch, however long we wait.

@@ -69,8 +69,13 @@ def pnw_fleet_config() -> dict:
   try:
     with open(PNW_FLEET_FILE) as f:
       cfg = json.load(f)
-    return cfg if isinstance(cfg, dict) else {}
-  except Exception:
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("vins", {}), dict):
+      raise TypeError("not of the shape above")
+    return cfg
+  except FileNotFoundError:
+    return {}  # no fleet file on this device
+  except Exception as e:  # fingerprinting must never crash on this file. The error text has no VIN in it
+    carlog.error({"event": "PNW fleet file unusable, no fallback from it", "file": PNW_FLEET_FILE, "error": repr(e)})
     return {}
 
 
@@ -224,7 +229,7 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
     else:
       fallback = fleet.get("no_vin_platform")
       fallback_kind = "no_vin"
-    if fallback is not None and fallback in interfaces:
+    if isinstance(fallback, str) and fallback in interfaces:
       car_fingerprint = fallback
       source = CarParams.FingerprintSource.fixed
       exact_match = True

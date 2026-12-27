@@ -27,6 +27,7 @@ pnw adaptations (control math untouched):
     With those defaults path_angle and path_offset are sent as 0 — matching BP out-of-the-box.
 """
 
+import math
 from collections import namedtuple, deque
 from numbers import Number
 
@@ -35,7 +36,7 @@ import numpy as np
 from numpy import clip, interp
 
 from opendbc.car import DT_CTRL
-from opendbc.car.vehicle_model import VehicleModel
+from opendbc.car.carlog import carlog
 from opendbc.car.ford.values import CarControllerParams, FordFlags
 from opendbc.car.ford.fordlat_pnw import CANFD_MAX_LATERAL_ACCEL, FiniteModelGate, apply_ford_curvature_limits, curvature_error_exceeded
 from opendbc.car.ford.values_pnw import BP_ANGLE_LIMITS, CURVATURE_MAX
@@ -152,12 +153,10 @@ class LateralCurvExt:
   """
 
   def __init__(self, CP):
-    # SubMaster for model data, live parameters, and selfdrive state
-    self.sm = messaging.SubMaster(['modelV2', 'vehicleParameters', 'selfdriveState'])
-    self.VM = VehicleModel(CP)
+    # SubMaster for model data and selfdrive state
+    self.sm = messaging.SubMaster(['modelV2', 'selfdriveState'])
     self.model = None
     self._model_gate = FiniteModelGate()
-    self.lp = None
     self.ss = None
 
     # Toggles (BP: updated from Params each frame; pnw: fixed at BP defaults, see module docstring)
@@ -268,23 +267,16 @@ class LateralCurvExt:
           setattr(self, attr, params.get_bool(key))
         else:
           setattr(self, attr, cast(params.get(key, return_default=True)))
-      except Exception:
-        pass  # key not registered in this tree — keep the BP default
+      except Exception:  # key not registered in this tree
+        carlog.exception(f"fordsafety2pnw: {key} unreadable, the BluePilot default stays")
 
   def update_sm(self):
-    """Update SubMaster and vehicle model. Called each frame before the lateral update."""
+    """Update SubMaster. Called each frame before the lateral update."""
     self.sm.update(0)
 
     self.model = self._model_gate.step(self.sm, self.model)  # bp71items2pnw: drop NaN/inf/short frames and a dead modelV2
-    if self.sm.updated['vehicleParameters']:
-      self.lp = self.sm['vehicleParameters']
     if self.sm.updated['selfdriveState']:
       self.ss = self.sm['selfdriveState']
-
-    if self.lp is not None:
-      x = max(self.lp.stiffnessFactor, 0.1)
-      sr = max(self.lp.steerRatio, 0.1)
-      self.VM.update_params(x, sr)
 
   def update(self, CC, CS, actuators, apply_curvature_last, CP):
     """
@@ -495,6 +487,7 @@ class LateralCurvExt:
       # Final reset handling
       if reset_steering == 1:
         path_angle = 0.0
+        desired_curvature_rate = 0.0  # not 0 after a lane change, and the panda refuses that while not steering
 
       # Clip all signals to DBC limits
       apply_curvature = clip(apply_curvature, -self.curvature_max, self.curvature_max)
@@ -521,8 +514,20 @@ class LateralCurvExt:
       path_angle = 0.0
       self.path_angle_deque.clear()
       self.LC_PID_controller.reset()
+      # nothing of this episode may steer the next one
+      self.curvature_rate_deque.clear()
+      self.human_turn = False
+      self.human_turn_hold_timer_s = 0.0
+      self.reset_steering_last = False
+      self.post_reset_ramp_active = False
+      self.post_lane_change_active = False
+      self.lane_change_last = False
       ramp_type = 0
       lateralUncertainty = 0.0
+
+    # max(nan, x) and np.clip keep a NaN, and the CAN packer raises on it. Raise here, where the caller falls back to the stock path
+    if not all(map(math.isfinite, (apply_curvature, desired_curvature_rate, path_angle))):
+      raise ValueError(f"not finite: {apply_curvature=} {desired_curvature_rate=} {path_angle=}")
 
     # Update state for next frame
     self.lateralUncertainty = lateralUncertainty

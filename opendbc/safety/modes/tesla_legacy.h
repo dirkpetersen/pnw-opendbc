@@ -44,7 +44,12 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
   // Brake pressed
   if ((external_panda && msg_matches(msg, 0x1f8U, 0U)) ||
       (!external_panda && msg_matches(msg, 0x20aU, chassis_bus))) {
-    safety.brake_pressed = ((msg->data[0] >> 2) & 0x03U) != 1U;
+    const uint8_t brake_status = (msg->data[0] >> 2) & 0x03U;
+    safety.brake_pressed = brake_status != 1U;
+    // 1 is released, 2 is applied. The others are no pedal state: not a brake that lateral may survive (pnw/mads.h)
+    if ((brake_status != 1U) && (brake_status != 2U)) {
+      mads_exit_controls(MADS_DISENGAGE_REASON_LAG);
+    }
   }
 
   // Cruise

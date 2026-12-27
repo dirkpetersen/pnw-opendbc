@@ -87,10 +87,12 @@ def _load_regen_config() -> dict:
   cfg = dict(_REGEN_DEFAULTS)
   try:
     with open(REGEN_CFG_PATH) as f:
-      raw = json.load(f)
+      raw = dict(json.load(f))
     for k in _REGEN_DEFAULTS:
       if k in raw:
         cfg[k] = float(raw[k])
+        if not math.isfinite(cfg[k]):  # min(max(nan, 0), 0.4) is nan, which the CAN packer raises on
+          raise ValueError(f"{k} is {cfg[k]}")
     err = ""
   except FileNotFoundError:
     err = ""  # no tuning on this device: the defaults
@@ -631,12 +633,18 @@ class CarController(CarControllerBase):
   def update(self, CC, CS, now_nanos):
     can_sends = []
 
-    # fordsafety2pnw: BluePilot updates SubMaster (modelV2/vehicleParameters/selfdriveState)
-    # and the vehicle model every frame, before the lateral step
-    if self._latext is not None:
-      self._latext.update_sm()
-    elif self._latext_angle is not None:
-      self._latext_angle.update_sm()
+    # fordsafety2pnw: BluePilot updates SubMaster (modelV2/selfdriveState)
+    # every frame, before the lateral step
+    try:
+      if self._latext is not None:
+        self._latext.update_sm()
+      elif self._latext_angle is not None:
+        self._latext_angle.update_sm()
+    except Exception:
+      carlog.exception("fordsafety2pnw: update_sm failed, falling back to stock lateral for this drive")
+      self._latext = self._latext_angle = None
+      self._angle_mode_engaged = False
+      self._shadow_curvature = 0.0
 
     actuators = CC.actuators
     hud_control = CC.hudControl
@@ -778,7 +786,12 @@ class CarController(CarControllerBase):
     # only, never with op-long, never engages/resumes ACC — full envelope in icbm_pnw.py). Sent at
     # the SCCM 10 Hz cadence pattern to camera+main like cancel/resume above.
     elif self._icbm_enabled or tja_press:
-      btn = self._icbm_buttons(CS, cc_held) if self._icbm_enabled else None
+      btn = None
+      if self._icbm_enabled:
+        try:
+          btn = self._icbm_buttons(CS, cc_held)
+        except Exception:
+          self._log_failure("icbm", "icbm2pnw: the button executor failed, no press this frame")
       if tja_press and btn is None and not (self._icbm_governor is not None and self._icbm_governor.pressing):
         can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, tja_toggle=True))
       elif btn == "dec" and (self.frame % CarControllerParams.BUTTONS_STEP) == 0:
@@ -818,9 +831,12 @@ class CarController(CarControllerBase):
         pass  # one 20Hz frame without a lat msg; stock path resumes next STEER_STEP
       else:
         self.apply_curvature_last = lat.apply_curvature
+        # Not steering while the driver turns the wheel, as in angle mode. An active request with curvature 0 is what the panda
+        # refuses then, when the truck turns at speed, and without frames for 1 s the PSCM faults.
+        lat_active = CC.latActive and not self._latext.human_turn
 
         if self.CP.flags & FordFlags.CANFD:
-          mode = 1 if CC.latActive else 0
+          mode = 1 if lat_active else 0
           counter = (self.frame // CarControllerParams.STEER_STEP) % 0x10
           can_sends.append(fordcan_pnw.create_lat_ctl2_msg(
             self.packer, self.CAN, mode, lat.ramp_type, lat.precision_type,
@@ -828,7 +844,7 @@ class CarController(CarControllerBase):
           ))
         else:
           can_sends.append(fordcan_pnw.create_lat_ctl_msg(
-            self.packer, self.CAN, CC.latActive, lat.ramp_type, lat.precision_type,
+            self.packer, self.CAN, lat_active, lat.ramp_type, lat.precision_type,
             -lat.path_offset, -lat.path_angle, -lat.apply_curvature, -lat.curvature_rate
           ))
 
@@ -1043,7 +1059,13 @@ class CarController(CarControllerBase):
       # TODO: look into using the actuators packet to send the desired speed
       st_gas = gas + (_regen_gas_bias(gas, self._regen_cfg) if CC.longActive else 0.0)
       if self._motor_first_capable:
-        st_gas = self._motor_first_step(CC, CS, brake_last, accel, accel_pitch_compensated, gas, st_gas)
+        stock_brake_request = self.brake_request
+        try:
+          st_gas = self._motor_first_step(CC, CS, brake_last, accel, accel_pitch_compensated, gas, st_gas)
+        except Exception:
+          carlog.exception("brakelamp2pnw: the rule failed, the stock brake rule applies for this drive")
+          self._motor_first_capable = self._motor_first = False
+          self.brake_request = stock_brake_request
       can_sends.append(fordcan.create_acc_msg(self.packer, self.CAN, CC.longActive, st_gas, accel, stopping, self.brake_request, v_ego_kph=V_CRUISE_MAX))
 
       self.accel = accel
@@ -1067,22 +1089,27 @@ class CarController(CarControllerBase):
 
     if (self.frame % CarControllerParams.ACC_UI_STEP) == 0 or send_ui:
       show_distance_bars = self.frame - self.distance_bar_frame < 400
+      acc_ui_msg = None
       if self._latext is not None:
         # fordlat2pnw/hud: 4-signal path -> BluePilot rich cluster messaging. BlueCruise blue display
         # + DM-state-driven TJA warning/text (Resume Control / Cancelled / hands prompts / lane
         # departure) computed from selfdriveState.alertType (already subscribed by LateralCurvExt).
         # Display-only, ACCDATA_3 (0x18A) is TX-allowlisted -> no safety surface.
-        standstill = CS.out.cruiseState.standstill
-        alert_type = self._latext.ss.alertType if getattr(self._latext, 'ss', None) is not None else ""
-        _tja_msg, _tja_warn, _hands = fordcan_pnw.compute_dm_msg_values(
-          alert_type, hud_control, True, main_on, standstill)
-        can_sends.append(fordcan_pnw.create_acc_ui_msg(self.packer, self.CAN, self.CP, main_on,
-          CC.latActive, fcw_alert, standstill, hud_control, CS.acc_tja_status_stock_values,
-          True, send_ui, show_distance_bars, _tja_warn, _tja_msg, truck_gap=self._truck_gap))
-      else:
-        can_sends.append(fordcan.create_acc_ui_msg(self.packer, self.CAN, self.CP, main_on, CC.latActive,
-                                                   fcw_alert, CS.out.cruiseState.standstill, show_distance_bars,
-                                                   hud_control, CS.acc_tja_status_stock_values, truck_gap=self._truck_gap))
+        try:
+          standstill = CS.out.cruiseState.standstill
+          alert_type = self._latext.ss.alertType if getattr(self._latext, 'ss', None) is not None else ""
+          _tja_msg, _tja_warn, _hands = fordcan_pnw.compute_dm_msg_values(
+            alert_type, hud_control, True, main_on, standstill)
+          acc_ui_msg = fordcan_pnw.create_acc_ui_msg(self.packer, self.CAN, self.CP, main_on,
+            CC.latActive, fcw_alert, standstill, hud_control, CS.acc_tja_status_stock_values,
+            True, send_ui, show_distance_bars, _tja_warn, _tja_msg, truck_gap=self._truck_gap)
+        except Exception:
+          self._log_failure("acc_ui", "fordlat2pnw: the BluePilot cluster message failed, the stock one is sent")
+      if acc_ui_msg is None:
+        acc_ui_msg = fordcan.create_acc_ui_msg(self.packer, self.CAN, self.CP, main_on, CC.latActive,
+                                               fcw_alert, CS.out.cruiseState.standstill, show_distance_bars,
+                                               hud_control, CS.acc_tja_status_stock_values, truck_gap=self._truck_gap)
+      can_sends.append(acc_ui_msg)
 
     # lanechgui2pnw: the panda blocks the camera's 0x4D6 only with the safety bit; without it openpilot sends none
     if self._lane_change_ui is not None:

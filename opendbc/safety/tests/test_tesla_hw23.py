@@ -511,6 +511,22 @@ class TestTeslaHW3Safety(TeslaLegacyLateralBase, MadsLateralOnBrakeTestBase):
         self.assertEqual(not revoked, self.safety.get_controls_allowed_lateral())
         self.assertEqual(not revoked, self._mads_lateral_tx())
 
+  def test_mads_tesla_only_a_valid_brake_status_keeps_lateral(self):
+    """Status 0 and 3 take controls_allowed like a brake, but lateral neither survives them nor comes back with them"""
+    for status in range(4):
+      for late in (False, True):  # late: a cancel before it, see MADS_BRAKE_RELATCH_US
+        with self.subTest(status=status, late=late):
+          self._mads_apply(True)
+          self._mads_brake(False)
+          self._mads_engage()
+          if late:
+            self._rx(self._di_state(1))
+            self.assertFalse(self.safety.get_controls_allowed_lateral())
+          self._rx(self._brake_status_msg(status))
+          self.assertEqual(status == 2 or (status == 1 and not late), self.safety.get_controls_allowed_lateral())
+          self._mads_brake(False)
+          self.assertEqual(status == 2 or (status == 1 and not late), self.safety.get_controls_allowed_lateral())
+
   def test_mads_tesla_stalk_cancel_without_brake_drops_lateral(self):
     """A cancel with the brake up (stalk push -> STANDBY) is an OP_DISENGAGE, not a brake: lateral ends."""
     self._mads_apply(True)

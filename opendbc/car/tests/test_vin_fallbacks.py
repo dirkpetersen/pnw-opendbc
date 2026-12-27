@@ -438,3 +438,25 @@ class TestCarHelpersIntegration:
     assert candidate is None  # falls through toward MOCK (caller maps None -> mock), no crash
     assert vin == REFERENCE_VIN
     decode_mock.assert_called_once_with(REFERENCE_VIN)
+
+
+class TestFleetFile:
+  """port0113 review: a bad fleet file must be logged and must not end fingerprinting; no file is normal"""
+  def _read(self, tmp_path, content):
+    path = tmp_path / "fleet.json"
+    if content is not None:
+      path.write_text(content)
+    with mock.patch.object(car_helpers, "PNW_FLEET_FILE", str(path)), mock.patch.object(car_helpers.carlog, "error") as error:
+      return car_helpers.pnw_fleet_config(), error.call_count
+
+  def test_good_and_absent_file(self, tmp_path):
+    assert self._read(tmp_path, None) == ({}, 0)
+    assert self._read(tmp_path, '{"vins": {"A": "B"}}') == ({"vins": {"A": "B"}}, 0)
+
+  def test_bad_files_are_logged(self, tmp_path):
+    for content in ('', '{"vins": ', '[]', '{"vins": ["A"]}', '{"vins": null}'):
+      assert self._read(tmp_path, content) == ({}, 1), content
+
+  def test_a_platform_that_is_no_string_is_no_match(self):
+    for fleet in ({"no_vin_platform": [LIGHTNING]}, {"no_vin_platform": {}}):
+      assert _run_fingerprint(VIN_UNKNOWN, fleet)[0][0] is None

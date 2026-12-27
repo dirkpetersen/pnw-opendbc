@@ -334,7 +334,8 @@ typedef struct {
   int ford_path_angle_last;
   int ford_path_offset_last;
   uint8_t ford_reset_latch_frames;    // frames left in which the human turn reset relaxes the rate checks
-  bool ford_angle_mode_engaged;       // from our own Lane_Assist_Data1
+  bool ford_angle_mode_declared;      // from our own Lane_Assist_Data1
+  bool ford_angle_mode_engaged;       // declared while lateral was allowed
   int ford_shadow_curvature;          // from our own Lane_Assist_Data1, CAN units of the curvature
   bool ford_lc_status_seen;           // lane centering status of the PSCM
   uint32_t ford_lc_status_ts;

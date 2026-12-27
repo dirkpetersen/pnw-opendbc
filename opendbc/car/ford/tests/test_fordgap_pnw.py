@@ -233,6 +233,7 @@ class _Latext:
   class ss:
     alertType = ""
   model = None
+  human_turn = False
 
   def update_sm(self):
     pass

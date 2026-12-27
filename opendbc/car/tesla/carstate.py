@@ -163,6 +163,7 @@ class CarState(CarStateBase):
     self.cruise_enabled_prev = False
 
     self.hands_on_level = 0
+    self.brake_fault = False
     self.eac_idle_cnt = 0        # steerdebounce2pnw: leaky counter for UNCODED inhibits only
     self.pnw = PnwVehicle(CP)    # teslastalk2pnw: capability view (no fingerprint checks in the feature code)
     self.stalk_prev = 0          # teslastalk2pnw: previous FWD/RWD/0 stalk code
@@ -302,7 +303,14 @@ class CarState(CarStateBase):
     ret.gasPressed = cp_pt.vl["DI_torque1"]["DI_pedalPos"] > 0
 
     # Brake pedal
-    ret.brakePressed = cp_chassis.vl["BrakeMessage"]["driverBrakeStatus"] == 2
+    # 1 is released, 2 is applied. The others are no pedal state: as in the panda (tesla_legacy.h) they end the speed control like
+    # a brake, and steering too, which may survive a real brake press only
+    brake_status = int(cp_chassis.vl["BrakeMessage"]["driverBrakeStatus"])
+    brake_fault = brake_status not in (1, 2) and cp_chassis.ts_nanos["BrakeMessage"]["driverBrakeStatus"] != 0
+    ret.brakePressed = brake_status == 2 or brake_fault
+    if brake_fault != self.brake_fault:
+      self.brake_fault = brake_fault
+      carlog.error(f"brake pedal status {'has no valid value' if brake_fault else 'valid again'}: driverBrakeStatus={brake_status}")
 
     # teslayaw2pnw: yaw rate (rad/s, positive = LEFT / counter-clockwise, the Ford convention controlsd's
     # kActl = yawRate / vEgo expects). Without this carState.yawRate stayed at the capnp default 0.0, so every
@@ -359,6 +367,7 @@ class CarState(CarStateBase):
           carlog.error(f"teslastalk2pnw: EPS refusal cleared{n}")
       self.eps_refused = refused
       ret.steerFaultTemporary = ret.steerFaultTemporary or refused
+    ret.steerFaultTemporary = ret.steerFaultTemporary or brake_fault
 
     # FSD disengages using union of handsOnLevel (slow overrides) and high angle rate faults (fast overrides, high speed)
     ret.steeringDisengage = self.hands_on_level >= 3 or (eac_status == "EAC_INHIBITED" and
