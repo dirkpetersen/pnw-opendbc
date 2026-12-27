@@ -379,9 +379,8 @@ class LateralCurvExt:
       lateralUncertainty = self._calculate_lateral_uncertainty(requested_curvature, apply_curvature, max_curvature)
 
       # Human turn / standstill reset: after apply_ford_curvature_limits_ext (for torque-bar max_curvature),
-      # force κ=0 and (below) path_angle=0 on the bus. ford.h reset latch treats desired_curvature==0 &&
-      # desired_path_angle==0 as the neutral reset frame and clears rate violations for that TX, then
-      # holds ~3s bypass (see ford.h reset_bypass_latch_counter on LateralMotionControl / LateralMotionControl2).
+      # force κ=0 and (below) path_angle=0 on the bus. carcontroller sends these frames in mode 0, the only one in
+      # which the panda takes a jump to 0. After it the signals ramp up from 0 inside the panda's rate limits.
       if reset_steering == 1:
         apply_curvature = 0.0
         self.post_reset_ramp_active = False

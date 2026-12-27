@@ -570,10 +570,10 @@ class CarController(CarControllerBase):
         self._motor_first_err_frame = self.frame
         carlog.exception("brakelamp2pnw: DisableFordSmootherBrakeLights unreadable, the stock brake rule applies")
 
-  def _motor_first_step(self, CC, CS, brake_last: bool, accel: float, accel_pitch_compensated: float, gas: float,
+  def _motor_first_step(self, CC, CS, brake_last: bool, request: float, accel: float, accel_pitch_compensated: float, gas: float,
                         st_gas: float) -> float:
     """brakelamp2pnw: sets self.brake_request (it holds the stock rule's bit) and returns the gas to send. Toggle OFF: changes neither."""
-    request, regen_cap, v_ego, why = CC.actuators.accel, CS.regen_cap, CS.out.vEgo, CS.regen_cap_why
+    regen_cap, v_ego, why = CS.regen_cap, CS.out.vEgo, CS.regen_cap_why
     if len(CC.orientationNED) != 3 or not math.isfinite(accel_pitch_compensated):
       accel_pitch_compensated, regen_cap, why = accel, 0., "slope unknown"
     if not math.isfinite(v_ego):
@@ -846,8 +846,8 @@ class CarController(CarControllerBase):
         self.apply_curvature_last = lat.apply_curvature
         # Not steering while the driver turns the wheel, as in angle mode. An active request with curvature 0 is what the panda
         # refuses then, when the truck turns at speed, and without frames for 1 s the PSCM faults.
-        # The reset at a standstill sends 0 at once, also from a curve. The panda takes that jump in mode 1 only with full engagement
-        lat_active = CC.latActive and not (self._latext.human_turn or (self._latext.reset_steering_last and not CC.enabled))
+        # The reset at a standstill sends 0 at once, also from a curve. The panda refuses that jump in mode 1
+        lat_active = CC.latActive and not (self._latext.human_turn or self._latext.reset_steering_last)
 
         if self.CP.flags & FordFlags.CANFD:
           mode = 1 if lat_active else 0
@@ -1033,8 +1033,8 @@ class CarController(CarControllerBase):
     ### longitudinal control ###
     # send acc msg at 50Hz
     if self.CP.openpilotLongitudinalControl and (self.frame % CarControllerParams.ACC_CONTROL_STEP) == 0:
-      accel = self._finite("accel", actuators.accel)
-      gas = accel
+      request = self._finite("accel", actuators.accel)
+      accel = gas = request
 
       if CC.longActive:
         # Compensate for engine creep at low speed.
@@ -1081,7 +1081,7 @@ class CarController(CarControllerBase):
       if self._motor_first_capable:
         stock_brake_request = self.brake_request
         try:
-          st_gas = self._motor_first_step(CC, CS, brake_last, accel, accel_pitch_compensated, gas, st_gas)
+          st_gas = self._motor_first_step(CC, CS, brake_last, request, accel, accel_pitch_compensated, gas, st_gas)
         except Exception:
           carlog.exception("brakelamp2pnw: the rule failed, the stock brake rule applies for this drive")
           self._motor_first_capable = self._motor_first = False

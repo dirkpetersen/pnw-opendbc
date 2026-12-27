@@ -5,7 +5,7 @@ from opendbc.can import CANParser
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.tesla import carcontroller
-from opendbc.car.tesla.values import CAR, DBC
+from opendbc.car.tesla.values import CANBUS, CAR, DBC
 
 NAN, INF = float("nan"), float("inf")
 
@@ -13,6 +13,9 @@ NAN, INF = float("nan"), float("inf")
 @pytest.mark.parametrize("bad", [NAN, INF, -INF])
 @pytest.mark.parametrize("car", [CAR.TESLA_MODEL_S_HW3, CAR.TESLA_MODEL_3])
 def test_bad_numbers_give_no_control(monkeypatch, car, bad):
+  # an HW1 car changes these in the class, for all cars of this process
+  monkeypatch.setattr(CANBUS, "powertrain", 4)
+  monkeypatch.setattr(CANBUS, "autopilot_powertrain", 6)
   logged = []
   monkeypatch.setattr(carcontroller.carlog, "error", lambda msg, *_: logged.append(str(msg)))
   CI = interfaces[car]

@@ -44,6 +44,8 @@ static void mads_update_control_state(void) {
   // the ONE engage source: openpilot itself becoming engaged
   if (mads_rising(safety.mads.op_controls_allowed)) {
     safety.mads.controls_requested_lateral = true;
+    // madsheartbeat2pnw: a new engagement starts with a new count, as enter_controls() does. A late brake and the release of the brake do not
+    safety.heartbeat_engaged_mads_mismatches = 0U;
   }
 
   // primary blockers: no further control processing on this cycle
@@ -113,8 +115,6 @@ static void mads_update_control_state(void) {
     safety.controls_allowed_lateral = true;
     safety.mads.current_disengage.active_reason = MADS_DISENGAGE_REASON_NONE;
     safety.mads.current_disengage.pending_reasons = MADS_DISENGAGE_REASON_NONE;
-    // madsheartbeat2pnw: a new latch starts with a new count, as enter_controls() does
-    safety.heartbeat_engaged_mads_mismatches = 0U;
   }
 }
 
@@ -136,8 +136,13 @@ static void mads_state_update(bool op_acc_main, bool op_allowed, bool is_braking
 
 // madsheartbeat2pnw: 1 Hz, the mirror of the controls_allowed watchdog. Only ever REVOKES.
 static void mads_heartbeat_check(void) {
-  // a request that waits for the brake release would become lateral authority later
-  if ((safety.controls_allowed_lateral || safety.mads.controls_requested_lateral) && !safety.heartbeat_engaged_mads) {
+  // All of these become lateral authority later without a new engagement: a request, the late brake window, and in pause mode a brake
+  // that is held. So openpilot must keep madsState.enabled up while the brake pauses lateral.
+  const bool waiting = safety.mads.controls_requested_lateral || safety.mads.op_disengage_pending ||
+                       (safety.mads.pause_lateral_on_brake &&
+                        (safety.mads.current_disengage.active_reason == MADS_DISENGAGE_REASON_BRAKE) &&
+                        (safety.mads.current_disengage.pending_reasons == MADS_DISENGAGE_REASON_BRAKE));
+  if ((safety.controls_allowed_lateral || waiting) && !safety.heartbeat_engaged_mads) {
     safety.heartbeat_engaged_mads_mismatches += 1U;
     if (safety.heartbeat_engaged_mads_mismatches >= 3U) {
       mads_exit_controls(MADS_DISENGAGE_REASON_HEARTBEAT_ENGAGED_MISMATCH);

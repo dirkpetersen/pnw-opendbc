@@ -296,6 +296,60 @@ class MadsLateralOnBrakeTestBase(abc.ABC):
       self._mads_brake(False)
       self.assertEqual(granted, self.safety.get_controls_allowed_lateral(), ticks)
 
+  def test_mads_heartbeat_watchdog_ends_a_pause(self):
+    """Neon 3: engaged in pause mode, the brake is held, openpilot goes away, then the driver releases the brake. Also with a late brake"""
+    for late in (False, True):
+      for ticks, granted in ((2, True), (3, False), (10, False)):
+        with self.subTest(late=late, ticks=ticks):
+          self._mads_apply(True, MadsSteeringModeOnBrake.PAUSE)
+          self._mads_engage()
+          if late:
+            self._mads_disengage_no_brake()
+          self._mads_brake(True)
+          self.safety.safety_heartbeat(True, False)
+          for _ in range(ticks):
+            self.safety.safety_heartbeat_check()
+          self.safety.safety_heartbeat(True, ticks == 10)  # too late
+          self._mads_brake(False)
+          self.assertEqual(granted, self.safety.get_controls_allowed_lateral())
+          # the release starts no new count
+          self.safety.safety_heartbeat(True, False)
+          self.safety.safety_heartbeat_check()
+          self.assertFalse(self.safety.get_controls_allowed_lateral())
+          # a new engagement gives it back
+          self.safety.safety_heartbeat(True, True)
+          self._mads_disengage_no_brake()
+          self._mads_engage()
+          self.assertTrue(self.safety.get_controls_allowed_lateral())
+          self.assertEqual(0, self.safety.get_heartbeat_engaged_mads_mismatches())
+
+  def test_mads_pause_with_a_heartbeat_resumes(self):
+    """The normal case: a long stop with the brake held, openpilot says that MADS is on"""
+    self._mads_apply(True, MadsSteeringModeOnBrake.PAUSE)
+    self._mads_engage()
+    self.safety.safety_heartbeat(True, True)
+    self._mads_brake(True)
+    for _ in range(60):
+      self.safety.safety_heartbeat_check()
+      self._mads_brake(True)
+      self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._mads_brake(False)
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+  def test_mads_heartbeat_watchdog_counts_in_the_late_brake_window(self):
+    """Carbon 3: the third tick between the drop of cruise and the brake. The brake gives nothing back then"""
+    for ticks, granted in ((1, True), (2, False)):
+      self._mads_apply(True)
+      self._mads_engage()
+      self.safety.safety_heartbeat(True, False)
+      self.safety.safety_heartbeat_check()
+      if ticks == 2:
+        self.safety.safety_heartbeat_check()
+      self._mads_disengage_no_brake()
+      self.safety.safety_heartbeat_check()
+      self._mads_brake(True)
+      self.assertEqual(granted, self.safety.get_controls_allowed_lateral(), ticks)
+
   def test_mads_heartbeat_watchdog_revokes_after_three_ticks(self):
     """THE scenario the watchdog exists for: the driver braked, openpilot disengaged, MADS is
     holding lateral ALONE -- and then openpilot stops asking for it (selfdrived restarted,

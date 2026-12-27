@@ -109,12 +109,13 @@ static const CurvatureSteeringLimits FORD_STEERING_LIMITS = {
 #define FORD_PATH_OFFSET_TO_CAN 100.0f   // CAN units per m
 #define FORD_MAX_PATH_ANGLE 500          // 0.25 rad. Angle mode may use the full range of the signal
 #define FORD_MAX_PATH_OFFSET 100         // 1 m
-#define FORD_RESET_LATCH_FRAMES 60U      // 3 s at 20 Hz
 // The PSCM keeps the last accepted frame when one is refused, and openpilot does not see that and goes on with its ramp. The rate
 // limit is one step per 50 ms since the last accepted frame (10 ms of jitter), so that it goes on, but never more than 3 steps.
 #define FORD_TWO_STEPS_US 90000U
 #define FORD_THREE_STEPS_US 140000U
-#define FORD_AUTHORITY_GAP_US 250000U    // a late brake takes the lateral authority for some ms, then openpilot goes on from the same path angle
+// Without an accepted frame for this long there is no reference any more, with or without authority. Longer than a late brake, which takes
+// the lateral authority for up to MADS_BRAKE_RELATCH_US between two frames, and shorter than the 1 s after which the PSCM drops the command.
+#define FORD_REFERENCE_MAX_AGE_US (MADS_BRAKE_RELATCH_US + 150000U)
 
 // the max change per frame (20 Hz) at this speed
 static int ford_max_delta(const struct lookup_t rate_lookup, float to_can) {
@@ -153,15 +154,25 @@ static bool ford_curvature_table_check(int curvature, bool steer_control_enabled
 #define FORD_LKA_HOLD_FRAMES 7U            // camera frames at 33 Hz (~210 ms), well under the PSCM's 1 s receive timeout
 #define FORD_LC_STATUS_MAX_AGE_US 150000U  // 5 frames of the 33 Hz status
 
+// Also called from the rx hook, so that an old reference is gone long before the timer wraps
+static void ford_expire_references(void) {
+  if (safety_get_ts_elapsed(safety_ts, safety.ford_accepted_ts) > FORD_REFERENCE_MAX_AGE_US) {
+    safety.curvature_state.desired_last = 0;
+    safety.ford_path_angle_last = 0;
+    safety.ford_path_offset_last = 0;
+  }
+}
+
 // Safety check for all signals of LateralMotionControl and LateralMotionControl2, in CAN units with the offset removed
 static bool ford_lateral_cmd_checks(bool steer_control_enabled, int curvature, int curvature_rate, int path_angle, int path_offset) {
+  ford_expire_references();
+
   const bool lateral_allowed = get_lateral_allowed();
   // a frame with a curvature is no angle mode frame, whatever was declared
   const bool angle_mode = safety.ford_angle_mode_engaged && lateral_allowed && (curvature == 0);
 
   // *** checks that nothing relaxes ***
-  // No steering without authority, and all signals are 0 while not steering
-  const bool authority_violation = steer_control_enabled && !lateral_allowed;
+  // All signals are 0 while not steering. Steering without authority is refused by steer_curvature_cmd_checks, there is no angle mode then
   const bool inactive_violation = !steer_control_enabled &&
                                   ((curvature != 0) || (curvature_rate != 0) || (path_angle != 0) || (path_offset != 0));
 
@@ -169,12 +180,11 @@ static bool ford_lateral_cmd_checks(bool steer_control_enabled, int curvature, i
   const bool range_violation = safety_max_limit_check(path_offset, FORD_MAX_PATH_OFFSET, -FORD_MAX_PATH_OFFSET) ||
                                (!angle_mode && safety_max_limit_check(path_angle, FORD_MAX_PATH_ANGLE, -FORD_MAX_PATH_ANGLE));
 
-  bool violation = authority_violation || inactive_violation || range_violation;
+  bool violation = inactive_violation || range_violation;
 
   // *** curvature checks ***
   const int curvature_last = safety.curvature_state.desired_last;
   bool curvature_violation = false;
-  bool curvature_table_violation = false;
   if (angle_mode) {
     // The path angle steers and there is no measurement of it. openpilot reports the curvature that it stands for,
     // compare that one with the measured curvature. It is a second check on top of the limits on the path angle.
@@ -183,10 +193,11 @@ static bool ford_lateral_cmd_checks(bool steer_control_enabled, int curvature, i
       violation = violation || rt_violation || ford_curvature_error_check(safety.ford_shadow_curvature);
     }
   } else {
-    curvature_table_violation = ford_curvature_table_check(curvature, steer_control_enabled);
-    // jerk, measured curvature, lateral accel and message rate, all of it also after a neutral frame
-    curvature_violation = steer_curvature_cmd_checks(curvature, 0, steer_control_enabled, FORD_STEERING_LIMITS);
+    const bool table_violation = ford_curvature_table_check(curvature, steer_control_enabled);
+    // jerk, measured curvature, lateral accel and message rate
+    curvature_violation = steer_curvature_cmd_checks(curvature, 0, steer_control_enabled, FORD_STEERING_LIMITS) || table_violation;
   }
+  violation = violation || curvature_violation;
 
   // *** path signals, rate of change from the last frame that the PSCM really got ***
   const uint32_t ts_elapsed = safety_get_ts_elapsed(safety_ts, safety.ford_accepted_ts);
@@ -211,28 +222,7 @@ static bool ford_lateral_cmd_checks(bool steer_control_enabled, int curvature, i
     path_rate_violation = path_angle_violation || path_offset_violation;
   }
 
-  // After a human turn openpilot starts again from a neutral frame: for 3 s our own rate limits are relaxed, not the values.
-  // Not the path signals in angle mode: there the path angle is the steering, and openpilot ramps it.
-  // controls_allowed on purpose, not lateral_allowed: openpilot sends neutral frames all the time while it does not steer,
-  // so with lateral authority only the latch would always be armed.
-  if (!safety.controls_allowed) {
-    safety.ford_reset_latch_frames = 0U;
-  } else if ((curvature == 0) && (path_angle == 0)) {
-    safety.ford_reset_latch_frames = FORD_RESET_LATCH_FRAMES;
-    curvature_table_violation = false;
-    path_rate_violation = path_rate_violation && safety.ford_angle_mode_engaged;
-  } else if (safety.ford_reset_latch_frames > 0U) {
-    safety.ford_reset_latch_frames -= 1U;
-    curvature_table_violation = false;
-    path_rate_violation = path_rate_violation && safety.ford_angle_mode_engaged;
-  } else {
-    // the table is active
-  }
-  curvature_violation = curvature_violation || curvature_table_violation;
-  violation = violation || curvature_violation;
-
   if (!violation && !path_rate_violation) {
-    // also after a relaxed table check: this is what the PSCM gets
     safety.curvature_state.desired_last = curvature;
     safety.ford_path_angle_last = path_angle;
     safety.ford_path_offset_last = path_offset;
@@ -242,13 +232,9 @@ static bool ford_lateral_cmd_checks(bool steer_control_enabled, int curvature, i
       safety.ford_lc_held = true;
     }
   } else {
-    // A refused frame moves no reference, but a curvature that was refused itself starts again from 0, as in steer_curvature_cmd_checks
-    safety.curvature_state.desired_last = curvature_violation ? 0 : curvature_last;
-    if (!lateral_allowed && (ts_elapsed >= FORD_AUTHORITY_GAP_US)) {
-      safety.curvature_state.desired_last = 0;
-      safety.ford_path_angle_last = 0;
-      safety.ford_path_offset_last = 0;
-    }
+    // A refused frame moves no reference. Only a curvature that is itself refused while authority is there starts again from 0, as in
+    // steer_curvature_cmd_checks
+    safety.curvature_state.desired_last = (curvature_violation && lateral_allowed) ? 0 : curvature_last;
     violation = true;
   }
   return violation;
@@ -279,6 +265,8 @@ static bool ford_fwd_hook(int bus_num, int addr) {
 }
 
 static void ford_rx_hook(const CANPacket_t *msg) {
+  ford_expire_references();
+
   // Signal: LatCtlSte_D_Stat (2 = active, 3 = ramp out)
   if (msg_matches(msg, FORD_Lane_Assist_Data3_FD1, FORD_MAIN_BUS)) {
     uint8_t lc_state = msg->data[2] & 0x7U;

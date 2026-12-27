@@ -134,7 +134,7 @@ def panda():
   from opendbc.safety.tests.test_ford import TestFordCANFDStockSafety
   t = TestFordCANFDStockSafety()
   t.setUp()
-  t._drain_reset_latch()
+  t._reset_last_values()
   yield t
   t.tearDown()
 

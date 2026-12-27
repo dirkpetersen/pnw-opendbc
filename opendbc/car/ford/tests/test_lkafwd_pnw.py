@@ -259,7 +259,7 @@ def test_angle_mode_closed_loop_panda_never_drops_the_angle_bit(toggle, race):
   assert param & ~FordSafetyFlags.LANE_CHANGE_UI == pt.safety.get_current_safety_param()
   pt.safety.set_safety_hooks(structs.CarParams.SafetyModel.ford, param)
   pt.safety.init_tests()
-  pt._drain_reset_latch()
+  pt._reset_last_values()
   v, curvature = 20.0, 0.004
   pt._rx(pt._speed_msg(v))
   pt._rx(pt._speed_msg_2(v))

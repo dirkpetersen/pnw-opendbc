@@ -333,7 +333,6 @@ typedef struct {
   // path signals of the last accepted frame, CAN units
   int ford_path_angle_last;
   int ford_path_offset_last;
-  uint8_t ford_reset_latch_frames;    // frames left in which the human turn reset relaxes the rate checks
   uint32_t ford_accepted_ts;          // of the last accepted steering frame
   bool ford_angle_mode_engaged;       // from our own Lane_Assist_Data1
   int ford_shadow_curvature;          // from our own Lane_Assist_Data1, CAN units of the curvature

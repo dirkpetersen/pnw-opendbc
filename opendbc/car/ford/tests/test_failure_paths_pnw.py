@@ -30,13 +30,13 @@ def logged(monkeypatch):
   return lines
 
 
-def _cc(curvature=0.002, accel=-1., enabled=True, lat=True):
+def _cc(curvature=0.002, accel=-1., enabled=True, lat=True, pitch=0.):
   cc = structs.CarControl()
   cc.enabled = cc.longActive = enabled
   cc.latActive = lat
   cc.actuators.curvature = curvature
   cc.actuators.accel = accel
-  cc.orientationNED = [0., 0., 0.]
+  cc.orientationNED = [0., pitch, 0.]
   return cc.as_reader()
 
 
@@ -92,6 +92,23 @@ def test_bad_accel_is_no_accel(logged, bad):
   assert ci.CC.accel < -0.5
   sent = _run(ci, _cc(accel=bad), 300)
   assert ci.CC.accel == ci.CC.gas == 0. and any(m[0] == 0x186 for m in sent)
+  assert sum("accel is not finite" in line for line in logged) == 1, logged
+
+
+@pytest.mark.parametrize("bad", [NAN, INF, -INF])
+@pytest.mark.parametrize("pitch", [-0.01, 0., 0.015])
+@pytest.mark.parametrize("braking", [False, True])
+def test_bad_accel_is_no_accel_with_smoother_brake_lights(logged, braking, pitch, bad):
+  """Neon 5: the rule read the raw request. -inf set the brake bits and took the gas off, NaN kept the bits on up a slope"""
+  def run(accel):
+    ci = _truck()
+    ci.CC._motor_first_capable, ci.CC._read_motor_first = True, lambda: None
+    ci.CC._motor_first_wanted, ci.CC._motor_first_read_err, ci.CC._motor_first = True, "", True
+    ci.CS.regen_cap, ci.CS.regen_cap_why, ci.CS.batt_limit = -2000., "", ""
+    _run(ci, _cc(accel=-1.5 if braking else 0.), 100)
+    assert ci.CC.brake_request is braking and ci.CC._motor_first
+    return [m for m in _run(ci, _cc(accel=accel, pitch=pitch), 100) if m[0] == 0x186], ci.CC.brake_request, ci.CC._motor_first_gas_off, ci.CC.gas
+  assert run(bad) == run(0.)
   assert sum("accel is not finite" in line for line in logged) == 1, logged
 
 
@@ -252,14 +269,14 @@ def test_the_panda_accepts_a_stop_in_a_curve_on_the_4_signal_path(enabled, curva
     if msg is not None:
       steer.append(msg)
   modes = [m["LatCtl_D2_Rq"] for m in steer]
-  assert modes[120:140] == [int(enabled)] * 20 and modes[60:120] == [1] * 60 and modes[-20:] == [1] * 20
+  assert modes[120:140] == [0] * 20 and modes[60:120] == [1] * 60 and modes[-20:] == [1] * 20
   assert abs(steer[119]["LatCtlCurv_No_Actl"]) > 0.005 and abs(steer[-1]["LatCtlCurv_No_Actl"]) > 0.005
   assert all(m["LatCtlCurv_No_Actl"] == m["LatCtlPath_An_Actl"] == 0 for m in steer[121:139])
 
 
 @pytest.mark.parametrize("sign", [-1, 1])
 def test_full_lock_in_angle_mode_does_not_wrap_to_the_other_side(sign):
-  """000002f4 seg 2, 2026-10-15: U-turn at 7 m/s. The wire has the negated value and ends at -0.5: +0.501 went out as full lock the other way"""
+  """000002f4 seg 2, 2026-10-15: tight right turn at 7 m/s. The wire has the negated value and ends at -0.5: +0.501 went out as full lock the other way"""
   ci = _with_angle_mode(_truck(7.))
   panda, steer = _Panda(True, 7.), []
   for frame in range(500):

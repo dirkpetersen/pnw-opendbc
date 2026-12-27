@@ -176,9 +176,9 @@ def test_no_brake_bit_and_no_gas_while_openpilot_does_not_drive_the_pedals(make)
   truck = make()
   assert truck.run(-1., [20.] * 40)[-1].brake == 1
   cc, step = truck.ci.CC, truck.ci.CC._motor_first_step
-  off = SimpleNamespace(longActive=False, orientationNED=[0., 0., 0.], actuators=SimpleNamespace(accel=-1.))
+  off = SimpleNamespace(longActive=False, orientationNED=[0., 0., 0.])
   cc.brake_request = False   # what the stock rule says
-  assert step(off, truck.ci.CS, True, -1., -1., -5., -5.) == -5. and cc.brake_request is False
+  assert step(off, truck.ci.CS, True, -1., -1., -1., -5., -5.) == -5. and cc.brake_request is False
 
 
 @pytest.mark.parametrize("seed", range(3))
@@ -312,13 +312,12 @@ def test_unknown_slope_or_speed_gives_the_stock_bit(make, ned, v):
     for request, accel in ((0., -0.6), (0.05, -0.4), (-0.05, 0.93), (-0.05, 0.2), (-0.3, -0.3), (-0.45, -0.1), (0.4, 0.4)):
       p = accel + math.sin(ned[1]) * ACCELERATION_DUE_TO_GRAVITY if ned else accel
       cc.brake_request = stock = make_stock_bit(was, p if math.isfinite(p) else accel)
-      control = SimpleNamespace(longActive=True, orientationNED=ned, actuators=SimpleNamespace(accel=request))
-      cc._motor_first_step(control, cs, was, accel, p, request, request)
+      control = SimpleNamespace(longActive=True, orientationNED=ned)
+      cc._motor_first_step(control, cs, was, request, accel, p, request, request)
       assert cc.brake_request is (stock or (was and request <= -0.3)), (was, request, accel)
       assert cc._motor_first_tele["blT"] == 0.
       json.dumps(cc._motor_first_tele, allow_nan=False)
-    control.actuators.accel = -0.6
-    cc._motor_first_step(control, cs, was, 0.9, p, -5., -5.)
+    cc._motor_first_step(control, cs, was, -0.6, 0.9, p, -5., -5.)
     assert cc.brake_request is True   # below -0.5 always
   assert cc._motor_first_why == ("speed unknown" if math.isnan(v) else "slope unknown")
 
