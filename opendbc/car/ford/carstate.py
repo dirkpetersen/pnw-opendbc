@@ -32,7 +32,9 @@ GAP_MAX_AGE_NS = 2_000_000_000
 # autostart2pnw: Steer_Assist_Data comes at 20 Hz; over 95 m are the no-data codes (102.2 up) and false objects
 LEAD_OBJECT_MAX_AGE_NS = 300_000_000
 LEAD_OBJECT_MAX_DIST = 95.
+LEAD_OBJECT_FAULTY = 102.25   # m, raw 1023 = 102.3 m. 102.2 is "no object", which is normal
 LEAD_OBJECT_LOST_NS = 5_000_000_000
+LEAD_OBJECT_BACK_NS = 1_000_000_000   # so long without a fault before "there again"
 GAP_LOG_S = 10.0   # at most one log line per this time, and the wait before "never received" is logged
 
 
@@ -68,7 +70,7 @@ class CarState(CarStateBase):
     # autostart2pnw: m, Ford's own lead object, NaN = none. card publishes it
     self.lead_object_dist = float("nan")
     self._lead_object_wanted = PnwVehicle(CP).auto_start
-    self._lead_object_ok_ns = 0
+    self._lead_object_ok_ns = self._lead_object_bad_ns = 0
     self._lead_object_lost = False
     self.lc_button = 0
     # onebutton2pnw: the ACC master ON/OFF button on the wheel. Surfaced as a mainCruise button
@@ -392,19 +394,20 @@ class CarState(CarStateBase):
     return ret
 
   def _read_lead_object(self, cp_cam) -> float:
-    """autostart2pnw: m, or NaN: no object, or no message (logged when it is missing for LEAD_OBJECT_LOST_NS)."""
-    if self.LEAD_OBJECT_MSG not in cp_cam.vl:
-      return float("nan")   # the DBC probe failed and said so
+    """autostart2pnw: m, or NaN: no object, no message or a faulty distance. The last two are logged when they last for LEAD_OBJECT_LOST_NS."""
+    in_parser = self.LEAD_OBJECT_MSG in cp_cam.vl   # never index it without this: that registers it alive-checked
+    vl = cp_cam.vl[self.LEAD_OBJECT_MSG] if in_parser else {}
+    d = vl.get("CmbbObjDistLong_L_Actl", LEAD_OBJECT_FAULTY)
+    ok = in_parser and self._age_ok(cp_cam, self.LEAD_OBJECT_MSG, "CmbbObjDistLong_L_Actl", LEAD_OBJECT_MAX_AGE_NS) and d < LEAD_OBJECT_FAULTY
     now = cp_cam._last_update_nanos
-    ok = self._age_ok(cp_cam, self.LEAD_OBJECT_MSG, "CmbbObjDistLong_L_Actl", LEAD_OBJECT_MAX_AGE_NS)
     if ok or self._lead_object_ok_ns == 0:
       self._lead_object_ok_ns = now
-    lost = now - self._lead_object_ok_ns >= LEAD_OBJECT_LOST_NS
+    if not ok:
+      self._lead_object_bad_ns = now
+    lost = now - self._lead_object_bad_ns < LEAD_OBJECT_BACK_NS if self._lead_object_lost else now - self._lead_object_ok_ns >= LEAD_OBJECT_LOST_NS
     if lost != self._lead_object_lost:
       self._lead_object_lost = lost
-      carlog.warning(f"autostart2pnw: Ford's lead object (0x3D7) is {'missing, no start by it' if lost else 'there again'}")
-    vl = cp_cam.vl[self.LEAD_OBJECT_MSG]
-    d = vl["CmbbObjDistLong_L_Actl"]
+      carlog.warning(f"autostart2pnw: Ford's lead object (0x3D7) is {'missing or faulty, no start by it' if lost else 'there again'}")
     return float(d) if ok and vl["CmbbObjConfdnc_D_Stat"] != 0 and 0. < d < LEAD_OBJECT_MAX_DIST else float("nan")
 
   def _read_gap_setting(self, cp_cam) -> int | None:
@@ -801,7 +804,7 @@ class CarState(CarStateBase):
         cam_msgs.append((CarState.LEAD_OBJECT_MSG, float("nan")))
     except Exception:
       # Rule 2 (Carbon 2026-12-21): GPS, Pro Power, energy, cluster and traffic-sign messages go dark for this drive
-      carlog.exception("get_can_parsers: DBC probe failed: GPS, Pro Power, energy, motor limit, cluster speed and traffic-sign "
+      carlog.exception("get_can_parsers: DBC probe failed: GPS, Pro Power, energy, motor limit, cluster speed, Ford lead object and traffic-sign "
                        + "messages are NOT registered for this drive")
       pt_msgs = []
       cam_msgs = []

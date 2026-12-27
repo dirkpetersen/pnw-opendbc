@@ -639,14 +639,12 @@ def test_toggle_read(monkeypatch, make, tmp_path):
     truck.run(0.5, [20.] * 300)
     assert not cc._motor_first and len(lines) == 1 and "the stock brake rule applies" in lines[0]
     assert cc._motor_first_tele["blWhy"] == "toggle unreadable"
-    params.put_bool(cc_mod.MOTOR_FIRST_KEY, False)
-    truck.run(0.5, [20.] * 102)
-    assert cc._motor_first and cc._motor_first_tele["blWhy"] == ""   # readable again
-    params.put_bool(cc_mod.MOTOR_FIRST_KEY, True)
+    params.put_bool(cc_mod.MOTOR_FIRST_KEY, True)   # directly from the error
     truck.run(0.5, [20.] * 102)
     assert not cc._motor_first and cc._motor_first_tele["blWhy"] == ""   # an opt-out has no reason, also after an error
     params.put_bool(cc_mod.MOTOR_FIRST_KEY, False)
     truck.run(0.5, [20.] * 102)
+    assert cc._motor_first and cc._motor_first_tele["blWhy"] == ""   # readable again
 
 
 def test_opt_out_is_the_stock_rule_from_the_first_frame(monkeypatch, make, tmp_path):
