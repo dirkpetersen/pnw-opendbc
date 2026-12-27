@@ -45,8 +45,9 @@ class CarState(CarStateBase):
     self.regen_cap_why = ""
     self._regen_cap_wanted = PnwVehicle(CP).motor_first_braking
     # brakelamplimits2pnw: why the motor cannot be trusted to slow the truck alone, "" = it can. carcontroller.py then runs the stock rule
-    self.batt_limit = "battery state not read yet"
+    self.batt_limit = "battery state not received"
     self._batt_high = self._batt_cold = False
+    self._batt_bad, self._batt_bad_ns = "", 0   # the last fault and its time
     self.lane_change_disp_stock: dict | None = None  # lanechgui2pnw: the camera's LaneChange_Disp; None = never seen or stale
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
     if CP.transmissionType == TransmissionType.automatic:
@@ -122,6 +123,7 @@ class CarState(CarStateBase):
   REGEN_CAP_MAX_AGE_NS = 100_000_000  # brakelamp2pnw: 10 frames of 0x167
   REGEN_CAP_STEP = 10.0  # brakelamp2pnw: Nm per 100 Hz frame
   BATT_MAX_AGE_NS = 5_000_000_000  # brakelamplimits2pnw: 0x24C is 10 Hz and its values change slowly
+  BATT_GOOD_NS = 10_000_000_000  # after a fault: good data for so long before it counts
   PSCM_LC_MISSING_LOG_S = 2.0  # lkafwd2pnw: startup grace before "never received" is an error
   # lkafwd2pnw: Lane_Assist_Data1 is 33 Hz. Over the panda's hand-over hold (ford.h FORD_LKA_HOLD_FRAMES: 7 camera frames,
   # first forwarded frame after about 240 ms), and with LKA_FWD_CHECK_FRAMES under the PSCM's 1 s receive timeout
@@ -161,14 +163,22 @@ class CarState(CarStateBase):
     return max(cap, self.regen_cap - self.REGEN_CAP_STEP)
 
   def _read_batt_limit(self, cp) -> str:
-    """brakelamplimits2pnw: 0x167 was never recorded with a full or a cold battery. Missing, old or invalid data is a limit too. Never makes
-    canValid false: ignore_alive (ENERGY_MSGS), and indexed only after the `in` check."""
+    """brakelamplimits2pnw: 0x167 was never recorded with a full or a cold battery. Missing, old or invalid data is a limit too, and after
+    old or invalid data the next 10 s, so that it cannot switch to and fro. Never makes canValid false:
+    ignore_alive (ENERGY_MSGS), and indexed only after the `in` check."""
     msg = "Battery_Traction_4_FD1"
-    if msg not in cp.vl or not self._age_ok(cp, msg, "BattTrac_Te_Actl", self.BATT_MAX_AGE_NS):
-      return "battery state missing or older than 5 s"
+    if msg not in cp.vl or cp.ts_nanos[msg]["BattTrac_Te_Actl"] == 0:
+      return "battery state not received"
     soc, temp = cp.vl[msg]["BattTracSoc2_Pc_Actl"], cp.vl[msg]["BattTrac_Te_Actl"]
-    if soc > 100. or temp > 100.:   # 163.82 = not known, 461 and 461.5 = unknown and fault; a frame of zeros is -50 C
-      return "battery state invalid"
+    bad = ""
+    if not self._age_ok(cp, msg, "BattTrac_Te_Actl", self.BATT_MAX_AGE_NS):
+      bad = "battery state older than 5 s"
+    elif soc > 100. or temp > 100.:   # 163.82 = not known, 461 and 461.5 = unknown and fault; a frame of zeros is -50 C
+      bad = "battery state invalid"
+    if bad:
+      self._batt_bad, self._batt_bad_ns = bad, cp._last_update_nanos
+    if self._batt_bad and cp._last_update_nanos - self._batt_bad_ns < self.BATT_GOOD_NS:
+      return self._batt_bad
     self._batt_high = soc > (93. if self._batt_high else 95.)
     self._batt_cold = temp < 8. or (self._batt_cold and temp <= 10.)
     return "battery over 95 %" if self._batt_high else "battery under 8 C" if self._batt_cold else ""

@@ -205,12 +205,15 @@ class CarController(CarControllerBase):
     self._motor_first_capable = veh.motor_first_braking  # brakelamp2pnw
     self._motor_first_wanted = False  # not DisableFordSmootherBrakeLights, read at 1 Hz; False until the first good read
     self._motor_first_path: str | None = None
-    self._motor_first = False         # the rule in force: it follows the toggle when the brake bit does not change by it
+    self._motor_first_read_err = ""
+    self._motor_first = False         # the rule in force: it follows the toggle and the battery when brake bit and gas do not change by it
     self._motor_first_gas_off = False
     self._motor_first_err_frame = -MOTOR_FIRST_LOG_FRAMES
     self._motor_first_why = ""        # the last logged reason for the stock thresholds
     self._motor_first_why_frame = -MOTOR_FIRST_LOG_FRAMES
     self._motor_first_bad_frame = 0   # the last frame with a reason
+    self._motor_first_state = "OFF"   # the last logged state of the rule; first line after 10 s, when all messages had time to come
+    self._motor_first_state_frame = 0
     self._motor_first_tele: dict = {}
     self._truck_bars_last = None     # the camera's (gap, bars) of the last frame
     self._gap_published = None       # the last gap setting given to FordLatStatus
@@ -549,8 +552,9 @@ class CarController(CarControllerBase):
       # the bytes, not get(): that gives False = "run the rule" for a damaged file. manager writes the default at every start
       with open(self._motor_first_path, "rb") as f:
         self._motor_first_wanted = {b"0": True, b"1": False}[f.read(2)]
+      self._motor_first_read_err = ""
     except Exception:
-      self._motor_first_wanted = False
+      self._motor_first_wanted, self._motor_first_read_err = False, "toggle unreadable"
       if self.frame - self._motor_first_err_frame >= MOTOR_FIRST_LOG_FRAMES:
         self._motor_first_err_frame = self.frame
         carlog.exception("brakelamp2pnw: DisableFordSmootherBrakeLights unreadable, the stock brake rule applies")
@@ -566,11 +570,16 @@ class CarController(CarControllerBase):
     brake, threshold = motor_first_brake_bit(brake_last, request, accel_pitch_compensated, regen_cap, v_ego)
     brake = brake and CC.longActive
 
-    # a switch must not drop the bit in the middle of a braking: only when both rules want the same, or when nothing asks for slowing
-    wanted = self._motor_first_wanted and not CS.batt_limit
-    if self._motor_first != wanted and (brake == self.brake_request or (request > 0. and accel_pitch_compensated > 0.)):
+    # a switch must not change the bit or the gas in a braking: only when nothing asks for slowing, or when both rules brake with the gas off
+    off_why = CS.batt_limit if self._motor_first_wanted else self._motor_first_read_err   # an opt-out has no reason
+    wanted = self._motor_first_wanted and not off_why
+    if not CC.longActive or (request > 0. and accel_pitch_compensated > 0.) or \
+       (brake and self.brake_request and gas == CarControllerParams.INACTIVE_GAS):
       self._motor_first = wanted
-      carlog.warning(f"brakelamp2pnw: Smoother Brake Lights {'ON' if wanted else f'OFF {CS.batt_limit}'}")
+    state = "ON" if wanted else f"OFF {off_why}".strip()
+    if self._motor_first == wanted and state != self._motor_first_state and self.frame - self._motor_first_state_frame >= MOTOR_FIRST_LOG_FRAMES:
+      self._motor_first_state, self._motor_first_state_frame = state, self.frame
+      carlog.warning(f"brakelamp2pnw: Smoother Brake Lights {state}")
 
     if self._motor_first:
       self.brake_request = brake
@@ -588,7 +597,7 @@ class CarController(CarControllerBase):
     request_max, pitch_max = (0., 0.2) if self._motor_first_gas_off else (-0.2, 0.)
     self._motor_first_gas_off = self._motor_first and brake and request < request_max and accel_pitch_compensated < pitch_max
     self._motor_first_tele = {"blOn": self._motor_first, "blBit": self.brake_request, "blCap": round(CS.regen_cap), "blT": round(threshold, 3),
-                              "blWhy": CS.batt_limit or why}
+                              "blWant": wanted, "blWhy": off_why or (why if wanted else "")}
     if not self._motor_first:
       return st_gas
     return CarControllerParams.INACTIVE_GAS if self._motor_first_gas_off else gas

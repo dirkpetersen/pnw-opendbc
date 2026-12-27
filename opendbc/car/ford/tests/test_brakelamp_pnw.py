@@ -215,8 +215,39 @@ def test_a_switch_in_a_braking_does_not_drop_the_bit(make, first):
       stock = make_stock_bit(bit, p)
       if cc._motor_first != was:
         changes += 1
-        assert (request > 0. and p > 0.) or motor_first_brake_bit(bit, request, p, FULL, v)[0] == stock
+        both_brake = motor_first_brake_bit(bit, request, p, FULL, v)[0] and stock and request < -0.5   # below -0.5 no rule sends gas
+        assert (request > 0. and p > 0.) or both_brake
   assert changes > 20
+
+
+@pytest.mark.parametrize("request_accel,pitch", [(-0.25, -math.atan(0.025)), (-0.45, 0.)])
+@pytest.mark.parametrize("first", [False, True])
+@pytest.mark.parametrize("by", ["battery", "toggle"])
+def test_a_switch_in_a_light_braking_changes_no_byte(make, request_accel, pitch, first, by):
+  """both rules want the bit, but only the new one sends no gas"""
+  def switch(on):
+    truck.ci.CS.batt_limit = "" if on or by == "toggle" else HIGH
+    truck.ci.CC._motor_first_wanted = on or by == "battery"
+  truck = make()
+  cc = truck.ci.CC
+  switch(first)
+  truck.run(0.5, [20.] * 40, pitch)
+  before = truck.run(request_accel, [20.] * 100, pitch)[-1]
+  assert before.brake == 1 and (before.gas == -5.) is first and cc._motor_first is first
+  for on in (not first, first, not first):
+    switch(on)
+    assert all(m == before for m in truck.run(request_accel, [20.] * 100, pitch)) and cc._motor_first is first
+  assert all(m.gas == -5. and m.brake == 1 for m in truck.run(-0.6, [20.] * 40, pitch)) and cc._motor_first is not first
+
+
+def test_a_switch_waits_in_a_slowing_without_brakes(make):
+  """uphill: no rule wants the bit, but the gas differs by the regen bias"""
+  truck, up = make(), pitch_of(1.)
+  before = truck.run(-0.25, [20.] * 60, up)[-1]
+  truck.ci.CS.batt_limit = HIGH
+  assert before.brake == 0 and all(m == before for m in truck.run(-0.25, [20.] * 100, up))
+  truck.run(0.1, [20.] * 2, up)
+  assert not truck.ci.CC._motor_first
 
 
 def make_stock_bit(bit, a):
@@ -283,7 +314,7 @@ def test_unknown_slope_keeps_the_creep_braking(make):
 @pytest.mark.parametrize("on", [False, True])
 def test_fault_lines_are_10_s_apart_and_only_with_the_toggle_on(monkeypatch, make, on):
   truck, lines = make(on), []
-  monkeypatch.setattr(cc_mod.carlog, "warning", lambda m, *a: lines.append(m) if "brakelamp2pnw" in m else None)
+  monkeypatch.setattr(cc_mod.carlog, "warning", lambda m, *a: lines.append(m) if "brakelamp2pnw" in m and "Smoother" not in m else None)
   for i in range(1250):   # 25 s, a fault that comes and goes
     truck.ci.CS.regen_cap_why = "" if i % 2 else "motor limit invalid"
     truck.run(-0.1, [20.] * 2)
@@ -369,15 +400,16 @@ def battery(soc, temp):
   return CanData(*CANPacker("ford_lincoln_base_pt").make_can_msg("Battery_Traction_4_FD1", 0, {"BattTracSoc2_Pc_Actl": soc, "BattTrac_Te_Actl": temp}))
 
 
-HIGH, COLD, INVALID, OLD = "battery over 95 %", "battery under 8 C", "battery state invalid", "battery state missing or older than 5 s"
+HIGH, COLD, INVALID, OLD = "battery over 95 %", "battery under 8 C", "battery state invalid", "battery state older than 5 s"
+NEVER = "battery state not received"
 
 
 def test_battery_limits_with_a_gap_from_the_can_frames():
   ci, t = car(), 0
-  assert ci.CS.batt_limit == OLD   # before the first frame
+  assert ci.CS.batt_limit == NEVER
   for soc, temp, want in ((58., 14.5, ""), (95., 14.5, ""), (95.1, 14.5, HIGH), (93.1, 14.5, HIGH), (93., 14.5, ""), (94.9, 14.5, ""),
                           (58., 8., ""), (58., 7.5, COLD), (58., 10., COLD), (58., 10.5, ""), (58., 8., ""), (96., 7., HIGH), (90., 9., COLD),
-                          (163.82, 14.5, INVALID), (58., 461., INVALID), (58., 461.5, INVALID), (58., 14.5, ""), (0., -50., COLD)):
+                          (0., -50., COLD), (58., 14.5, "")):
     t += 100_000_000
     ci.update([(t, [battery(soc, temp)])])
     assert ci.CS.batt_limit == want, (soc, temp)
@@ -388,9 +420,84 @@ def test_a_battery_message_that_stops_is_a_limit_and_never_invalid_can():
   parser = next(p for p in ci.can_parsers.values() if p.bus == 0)
   for i in range(1, 2001):
     ci.update([(i * 10_000_000, [battery(58., 14.5)] if i <= 200 and i % 10 == 0 else [])])
-    assert ci.CS.batt_limit == ("" if 10 <= i <= 700 else OLD), i
+    assert ci.CS.batt_limit == (NEVER if i < 10 else "" if i <= 700 else OLD), i
   state = parser.message_states[parser.dbc.name_to_msg["Battery_Traction_4_FD1"].address]
   assert state.ignore_alive and state.valid(parser._last_update_nanos, False)
+
+
+@pytest.mark.parametrize("bad", [(163.82, 14.5), (58., 461.), (58., 461.5), None])
+def test_after_bad_battery_data_ten_seconds_of_good_data(bad):
+  ci = car()
+
+  def run(start, end, value):
+    for i in range(start, end):
+      ci.update([(i * 100_000_000, [battery(*value)] if value else [])])
+      yield i, ci.CS.batt_limit
+  want = INVALID if bad else OLD
+  assert not any(limit for _, limit in run(1, 20, (58., 14.5)))
+  assert [limit for _, limit in run(20, 80, bad)][-1] == want
+  assert all(limit == (want if i < 179 else "") for i, limit in run(80, 200, (58., 14.5)))
+  for k in range(20):   # comes and goes: no change to and fro
+    assert all(limit == INVALID for _, limit in run(200 + 10 * k, 205 + 10 * k, (58., 461.)))
+    assert all(limit == INVALID for _, limit in run(205 + 10 * k, 210 + 10 * k, (58., 14.5)))
+
+
+@pytest.mark.parametrize("updates", [0, 1, 700])
+def test_the_start_without_a_battery_message_is_the_stock_rule(monkeypatch, make, updates):
+  """the real CarState, also before its first update"""
+  truck, stock = Truck(monkeypatch, True), make(on=False)
+  cc, cs = truck.ci.CC, truck.ci.CS
+  if updates == 0:
+    cs.batt_limit = type(cs)(cs.CP).batt_limit
+  for i in range(1, updates + 1):
+    truck.ci.update([(i * 10_000_000, [])])
+  cs.regen_cap, cc._motor_first_wanted = FULL, True
+  assert cs.batt_limit == NEVER
+  for args in road(6):
+    assert truck.run(*args) == stock.run(*args)
+  assert not cc._motor_first
+
+
+def test_log_of_the_state(monkeypatch, make):
+  """one line when the reason changes, also from the start, never more than one per 10 s"""
+  truck, lines = make(on=False), []
+  cc, cs = truck.ci.CC, truck.ci.CS
+  monkeypatch.setattr(cc_mod.carlog, "warning", lambda m, *a: lines.append(m.split("Lights ")[1]) if "Smoother" in m else None)
+  cs.batt_limit = HIGH
+  truck.run(0.5, [20.] * 1500)
+  assert lines == []   # opt-out: no battery reason
+  cc._motor_first_wanted = True
+  truck.run(0.5, [20.] * 1500)
+  assert lines == [f"OFF {HIGH}"]
+  cs.batt_limit = COLD
+  truck.run(0.5, [20.] * 1100)
+  assert lines == [f"OFF {HIGH}", f"OFF {COLD}"]
+  for i in range(1500):   # 30 s
+    cs.batt_limit = "" if i % 2 else INVALID
+    truck.run(0.5, [20.] * 2)
+  assert len(lines) <= 5
+  cs.batt_limit = ""
+  truck.run(0.5, [20.] * 1100)
+  assert lines[-1] == "ON"
+  cs.batt_limit = HIGH
+  n = len(lines)
+  truck.run(-0.25, [20.] * 1100)
+  assert len(lines) == n   # it still runs
+  truck.run(0.5, [20.] * 2)
+  assert lines[n:] == [f"OFF {HIGH}"]
+  cc._motor_first_wanted = False
+  truck.run(0.5, [20.] * 1100)
+  assert lines[-1] == "OFF"
+
+
+def test_log_from_the_start(monkeypatch, make):
+  truck, lines = make(on=False), []
+  monkeypatch.setattr(cc_mod.carlog, "warning", lambda m, *a: lines.append(m) if "Smoother" in m else None)
+  truck.ci.CC._motor_first_wanted, truck.ci.CS.batt_limit = True, NEVER
+  truck.run(0.5, [20.] * 990)
+  assert not lines   # the first message can still come
+  truck.run(0.5, [20.] * 1000)
+  assert len(lines) == 1 and NEVER in lines[0]
 
 
 @pytest.mark.parametrize("limit", [HIGH, OLD])
@@ -463,9 +570,10 @@ def test_toggle_read(monkeypatch, make, tmp_path):
     cc._motor_first_err_frame = -cc_mod.MOTOR_FIRST_LOG_FRAMES
     truck.run(0.5, [20.] * 300)
     assert not cc._motor_first and len(lines) == 1 and "the stock brake rule applies" in lines[0]
+    assert cc._motor_first_tele["blWhy"] == "toggle unreadable"
     params.put_bool(cc_mod.MOTOR_FIRST_KEY, False)
     truck.run(0.5, [20.] * 102)
-    assert cc._motor_first   # readable again
+    assert cc._motor_first and cc._motor_first_tele["blWhy"] == ""   # readable again
 
 
 def test_opt_out_is_the_stock_rule_from_the_first_frame(monkeypatch, make, tmp_path):
@@ -491,7 +599,7 @@ def test_an_openpilot_without_the_toggle_runs_the_stock_rule(monkeypatch, make, 
   assert not truck.ci.CC._motor_first_wanted and not truck.ci.CC._motor_first and len(lines) == 1
 
 
-@pytest.mark.parametrize("before,request_accel,slope,bit,end", [(-0.6, -0.35, 1., 1, -0.2), (0.5, -0.3, 0., 0, -1.)])
+@pytest.mark.parametrize("before,request_accel,slope,bit,end", [(-0.6, -0.35, 1., 1, 0.1), (0.5, -0.3, 0., 0, -1.)])
 def test_a_read_error_in_a_braking_waits_until_both_rules_want_the_same_bit(monkeypatch, make, before, request_accel, slope, bit, end):
   """uphill the new rule holds the bit and the stock rule would drop it; in light slowing on a flat road it is the other way round"""
   truck, pitch = make(on=True), pitch_of(slope)
@@ -512,4 +620,15 @@ def test_telemetry(make):
   truck.ci.CC._latstat_params = SimpleNamespace(put_nonblocking=lambda k, v: put.append((k, v)))
   truck.run(-1., [20.] * 60)
   assert put[-1][0] == "FordLatStatus"
-  assert {k: v for k, v in put[-1][1].items() if k[:2] == "bl"} == {"blOn": True, "blBit": True, "blCap": -3076, "blT": -0.43, "blWhy": ""}
+  assert {k: v for k, v in put[-1][1].items() if k[:2] == "bl"} == {"blOn": True, "blBit": True, "blCap": -3076, "blT": -0.43, "blWant": True, "blWhy": ""}
+  cc = truck.ci.CC
+  truck.ci.CS.batt_limit = HIGH
+  for wanted, err, want, why in ((True, "", False, HIGH), (False, "", False, ""), (False, "toggle unreadable", False, "toggle unreadable")):
+    cc._motor_first_wanted, cc._motor_first_read_err = wanted, err
+    truck.run(0.5, [20.] * 2)
+    assert (cc._motor_first_tele["blWant"], cc._motor_first_tele["blWhy"]) == (want, why)
+  truck.ci.CS.batt_limit, truck.ci.CS.regen_cap_why, cc._motor_first_read_err = "", "ABS or ESC active", ""
+  for wanted in (True, False):
+    cc._motor_first_wanted = wanted
+    truck.run(0.5, [20.] * 2)
+    assert cc._motor_first_tele["blWhy"] == ("ABS or ESC active" if wanted else "")
