@@ -5,6 +5,7 @@
 #include <stdbool.h>
 
 #include "opendbc/safety/can.h"
+#include "opendbc/safety/pnw/mads_declarations.h"
 
 // from cereal.car.CarParams.SafetyModel
 #define SAFETY_SILENT 0U
@@ -249,7 +250,7 @@ bool get_longitudinal_allowed(void);
 uint32_t microsecond_timer_get(void);
 
 void safety_tick(void);
-void safety_heartbeat(bool engaged);
+void safety_heartbeat(bool engaged, bool engaged_mads);
 void safety_heartbeat_check(void);
 void safety_alternative_experience(int alt_exp);
 
@@ -318,10 +319,27 @@ typedef struct {
 
   CurvatureSteeringState curvature_state;
 
+  // mads2pnw: parallel lateral authority, see pnw/mads_declarations.h
+  bool controls_allowed_lateral;
+  bool heartbeat_engaged_mads;                 // openpilot still wants lateral, passed in heartbeat USB command
+  uint32_t heartbeat_engaged_mads_mismatches;  // count of mismatches between heartbeat_engaged_mads and controls_allowed_lateral
+  MADSState mads;
+
   // time since safety mode has been changed
   uint32_t safety_mode_cnt;
 
   RxStatus rx_status[MAX_RX_CHECKS];  // dynamic state of current_safety_config.rx_checks
+
+  // last commanded path signals, CAN units
+  int ford_path_angle_last;
+  int ford_path_offset_last;
+  uint8_t ford_reset_latch_frames;    // frames left in which the human turn reset relaxes the rate checks
+  bool ford_angle_mode_engaged;       // from our own Lane_Assist_Data1
+  int ford_shadow_curvature;          // from our own Lane_Assist_Data1, CAN units of the curvature
+  bool ford_lc_status_seen;           // lane centering status of the PSCM
+  uint32_t ford_lc_status_ts;
+  bool ford_lc_held;
+  uint8_t ford_lka_hold_frames;
 
   uint32_t honda_brake;
   bool honda_brake_switch_prev;
@@ -356,6 +374,8 @@ typedef struct {
   GmHardware gm_hw;
   const LongitudinalLimits *gm_long_limits;
   bool gm_pcm_cruise;
+
+  bool ford_lka_fwd_available;
 
   bool honda_alt_brake_msg;
   bool honda_bosch_long;

@@ -1,3 +1,4 @@
+import json
 import os
 import time
 
@@ -10,6 +11,7 @@ from opendbc.car.fw_versions import ObdCallback, get_fw_versions_ordered, get_pr
 from opendbc.car.mock.values import CAR as MOCK
 from opendbc.car.values import BRANDS
 from opendbc.car.vin import get_vin, is_valid_vin, VIN_UNKNOWN
+from opendbc.car.vin_fallbacks import decode_vin_platform
 
 FRAME_FINGERPRINT = 100  # 1s
 
@@ -37,6 +39,39 @@ def _get_interface_names() -> dict[str, list[str]]:
 # imports from directory opendbc/car/<name>/
 interface_names = _get_interface_names()
 interfaces = load_interfaces(interface_names)
+
+
+# pnw: fleet identity fallback — config lives ON-DEVICE ONLY (VINs are personal data, never in the
+# repo): /data/pnw/fleet_vins.json (mode 600), shape:
+#   {"vins": {"<17-char VIN>": "<PLATFORM>"}, "no_vin_platform": "<PLATFORM>"}
+# "vins": VIN -> platform. A vendor OTA reflashes modules and changes their FW part-number strings,
+#   breaking exact FW matching (the 2025 Lightning is exact-match-only: its EPS answers no Ford
+#   platform-code query, so fuzzy matching can never rescue it). The VIN never changes.
+# "no_vin_platform": two-car-fleet inference — when everything failed AND the live-queried VIN reads
+#   UNKNOWN, assume the fleet car whose VIN is unreadable over CAN (the Tesla Raven). This is also
+#   the ONLY identity path for a car whose platform split isn't encoded in the VIN at all (Tesla
+#   HW2/HW3/HW4 — see vin_fallbacks.py's module docstring, §4.4 of the design doc).
+# Missing/unparseable file, or a platform name not in `interfaces` -> stock behavior (MOCK).
+#
+# vinfp2pnw (2026-08): a THIRD layer sits between the two above — decode_vin_platform()
+# (opendbc/car/vin_fallbacks.py) is an IN-REPO (not on-device, not personal data), declarative
+# registry that recognizes an entire vehicle CLASS (make/model/year) by decoding fixed VIN
+# positions, so a known-unreliable-fingerprint model doesn't need every individual VIN enumerated
+# in fleet_vins.json. "vins" (exact-VIN) still wins when both match — it's the more specific,
+# manually-curated override; the decode registry is the generalization beneath it. See
+# docs/VIN-FINGERPRINT2PNW.md §6 for the full precedence and §7 for the safety analysis (this
+# selects the panda safety model indirectly via the fingerprint, so it stays conservative-or-nothing
+# throughout: any ambiguity in either layer resolves to "assign nothing", never a guess).
+PNW_FLEET_FILE = "/data/pnw/fleet_vins.json"
+
+
+def pnw_fleet_config() -> dict:
+  try:
+    with open(PNW_FLEET_FILE) as f:
+      cfg = json.load(f)
+    return cfg if isinstance(cfg, dict) else {}
+  except Exception:
+    return {}
 
 
 def can_fingerprint(can_recv: CanRecvCallable) -> tuple[str | None, dict[int, dict]]:
@@ -108,6 +143,24 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
       cached = False
 
     exact_fw_match, fw_candidates = match_fw_to_car(car_fw, vin)
+
+    # fpcache2pnw (2026-07-11 poisoned-cache incident): a cached FW set can be unmatchable — e.g. a
+    # partial sleepy-bus query persisted under a real-car label by the fleet fallback. Re-matching it
+    # fails deterministically on every card restart of the session (toggle onroad-cycle, ignitionCan
+    # flap), and the fleet fallback below is intentionally dead for cached VINs — so the session was
+    # doomed to MOCK even with the car fully on. Instead: fall back ONCE to a full live VIN+FW query
+    # (cached=False), which both gives exact matching a real shot and legitimately re-arms the fleet
+    # fallback on a LIVE-queried VIN (the device-swap guard is preserved). Still one-shot, still
+    # entirely inside the startup fingerprint — CarParams can never change mid-drive.
+    if cached and len(fw_candidates) == 0:
+      carlog.error({"event": "cached FW matched no candidates - falling back to live FW query",
+                    "cached_fw_count": len(car_fw), "cached_vin": vin})
+      set_obd_multiplexing(True)
+      vin_rx_addr, vin_rx_bus, vin = get_vin(can_recv, can_send, (0, 1))
+      ecu_rx_addrs = get_present_ecus(can_recv, can_send, set_obd_multiplexing, num_pandas=num_pandas)
+      car_fw = get_fw_versions_ordered(can_recv, can_send, set_obd_multiplexing, vin, ecu_rx_addrs, num_pandas=num_pandas)
+      cached = False
+      exact_fw_match, fw_candidates = match_fw_to_car(car_fw, vin)
   else:
     vin_rx_addr, vin_rx_bus, vin = -1, -1, VIN_UNKNOWN
     exact_fw_match, fw_candidates, car_fw = True, set(), []
@@ -136,6 +189,49 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
     car_fingerprint = list(fw_candidates)[0]
     source = CarParams.FingerprintSource.fw
     exact_match = exact_fw_match
+
+  # pnw: fleet identity fallback — fires only when FW matching AND CAN fingerprinting both came up
+  # empty (post-vendor-OTA FW churn), and only on a LIVE-queried VIN: a cached VIN could be stale
+  # from the other fleet car after a device swap and must never label this one (Gemini review catch;
+  # CarParamsCache is CLEAR_ON_MANAGER_START so cache can't cross a swap anyway — belt and braces).
+  # Logged loudly so a fallback hit is visible and the new FW strings get captured + added to
+  # fingerprints.py (see pnw-pilot-deploy skill, vendor-OTA recipe).
+  #
+  # vinfp2pnw precedence (design doc §6): exact-VIN safety net (fleet_vins.json "vins") first — it's
+  # the manually-curated, most-specific override — THEN the in-repo decode registry (any instance of
+  # a known make/model/year, matched by decoding the live VIN), THEN "no_vin_platform" for a car
+  # whose VIN is unreadable/undecodable (the Raven; VIN decode can never identify it — see
+  # vin_fallbacks.py §4.4). Only ONE of these three ever supplies `fallback`, in that order.
+  if car_fingerprint is None and not cached:
+    fleet = pnw_fleet_config()
+    fallback = None
+    fallback_kind = None
+    if vin != VIN_UNKNOWN:
+      fallback = fleet.get("vins", {}).get(vin)
+      fallback_kind = "exact_vin"
+      if fallback is None:
+        fallback_kind = "vin_decode"
+        # N2 (adversarial-review should-fix, fixed 2026-08-10): defense in depth. vin_fallbacks.py's
+        # own matcher already fails safe on a malformed registry ROW (skips just that row), but this
+        # is the outermost guard against decode_vin_platform() itself somehow raising (a bug in the
+        # matcher, an unexpected type, ...) - fingerprinting must NEVER crash on this fallback path;
+        # any exception here is treated exactly like "no match" and falls through toward MOCK.
+        try:
+          fallback = decode_vin_platform(vin)
+        except Exception as e:
+          carlog.error({"event": "VIN decode registry raised - treating as no match (fail-safe)", "vin": vin, "error": repr(e)})
+          fallback = None
+    else:
+      fallback = fleet.get("no_vin_platform")
+      fallback_kind = "no_vin"
+    if fallback is not None and fallback in interfaces:
+      car_fingerprint = fallback
+      source = CarParams.FingerprintSource.fixed
+      exact_match = True
+      carlog.error({"event": "PNW fleet identity fallback", "vin": vin, "car_fingerprint": car_fingerprint,
+                    "fw_count": len(car_fw), "fallback_kind": fallback_kind})
+    elif fallback is not None:
+      carlog.error({"event": "PNW fleet fallback IGNORED - unknown platform", "platform": str(fallback), "fallback_kind": fallback_kind})
 
   if fixed_fingerprint:
     car_fingerprint = fixed_fingerprint

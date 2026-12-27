@@ -9,6 +9,7 @@ from opendbc.car.vehicle_model import VehicleModel
 from opendbc.can import CANDefine
 from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.common as common
+from opendbc.safety.tests.mads_common import MadsBitsRefusedTestBase
 from opendbc.safety.tests.common import CANPackerSafety, away_round, round_speed
 
 MSG_DAS_steeringControl = 0x488
@@ -23,7 +24,8 @@ def round_angle(apply_angle, can_offset=0):
   return away_round(apply_angle_can + rnd_offset) * 0.1 - 1638.35
 
 
-class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, common.LongitudinalAccelSafetyTest):
+class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, common.LongitudinalAccelSafetyTest,
+                         MadsBitsRefusedTestBase):
   # HW1 configuration - based on tesla_legacy.h
   RELAY_MALFUNCTION_ADDRS = {0: (MSG_DAS_steeringControl, MSG_DAS_Control_HW1)}
   FWD_BLACKLISTED_ADDRS = {2: [MSG_DAS_steeringControl, MSG_DAS_Control_HW1]}
@@ -85,8 +87,10 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
 
   def _user_brake_msg(self, brake):
     # HW1 uses BrakeMessage with driverBrakeStatus signal
-    values = {"driverBrakeStatus": 2 if brake else 1}
-    return self.packer.make_can_msg_safety("BrakeMessage", 0, values)
+    return self._brake_status_msg(2 if brake else 1)
+
+  def _brake_status_msg(self, status):
+    return self.packer.make_can_msg_safety("BrakeMessage", 0, {"driverBrakeStatus": status})
 
   def _speed_msg(self, speed):
     # HW1 uses ESP_B message with ESP_vehicleSpeed signal
@@ -121,6 +125,13 @@ class TestTeslaHW1Safety(common.CarSafetyTest, common.AngleSteeringSafetyTest, c
 
   def _accel_msg(self, accel: float):
     return self._long_control_msg(10, accel_limits=(accel, max(accel, 0)))
+
+  def test_brake_status_not_released(self):
+    """pnw: only 1 = "not applied" is a released brake. 0 (not known, a frame of zeros) and 3 count as pressed, too."""
+    for status in range(4):
+      with self.subTest(status=status):
+        self._rx(self._brake_status_msg(status))
+        self.assertEqual(status != 1, self.safety.get_brake_pressed_prev())
 
   def test_rx_hook(self):
     # Legacy models don't have checksums for most messages

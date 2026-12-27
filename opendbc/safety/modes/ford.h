@@ -14,12 +14,16 @@
 #define FORD_ACCDATA               0x186U   // TX by OP, ACC controls
 #define FORD_ACCDATA_3             0x18AU   // TX by OP, ACC/TJA user interface
 #define FORD_Lane_Assist_Data1     0x3CAU   // TX by OP, Lane Keep Assist
+#define FORD_Lane_Assist_Data3_FD1 0x3CCU   // RX from PSCM, its lane-centering status (CAN FD)
 #define FORD_LateralMotionControl  0x3D3U   // TX by OP, Lateral Control message
 #define FORD_LateralMotionControl2 0x3D6U   // TX by OP, alternate Lateral Control message
 #define FORD_IPMA_Data             0x3D8U   // TX by OP, IPMA and LKAS user interface
+#define FORD_PnwProPowerOnboard    0x455U   // TX by OP, Pro Power Onboard button of the Lightning (body function, not in a Ford DBC)
+#define FORD_LaneChange_Disp       0x4D6U   // TX by OP (opt-in safety param bit), CAN FD cluster lane-change display
 
 // CAN bus numbers.
 #define FORD_MAIN_BUS 0U
+#define FORD_CAM_BUS  2U
 
 static uint8_t ford_get_counter(const CANPacket_t *msg) {
   uint8_t cnt = 0;
@@ -81,11 +85,11 @@ static bool ford_get_quality_flag_valid(const CANPacket_t *msg) {
 }
 
 #define FORD_INACTIVE_CURVATURE 1000
-#define FORD_INACTIVE_CURVATURE_RATE 4096U
-#define FORD_INACTIVE_PATH_OFFSET 512U
-#define FORD_INACTIVE_PATH_ANGLE 1000U
+#define FORD_INACTIVE_CURVATURE_RATE 4096
+#define FORD_INACTIVE_PATH_OFFSET 512
+#define FORD_INACTIVE_PATH_ANGLE 1000
 
-#define FORD_CANFD_INACTIVE_CURVATURE_RATE 1024U
+#define FORD_CANFD_INACTIVE_CURVATURE_RATE 1024
 
 static const CurvatureSteeringLimits FORD_STEERING_LIMITS = {
   .max_curvature = 1000,              // 0.02 rad/m * curvature_to_can
@@ -96,7 +100,167 @@ static const CurvatureSteeringLimits FORD_STEERING_LIMITS = {
   .max_steer_power = 0,               // disabled, Ford has no steed power signal
 };
 
+// fordsafety2pnw, angle2pnw: Ford steers with four signals: curvature, curvature rate, path angle and path offset.
+// The signals and tables are from BluePilot (alan-polk). openpilot sends one of two modes:
+//  - curvature mode: the curvature steers, the path signals are small trims
+//  - angle mode: the curvature is 0 and the path angle steers. Our own Lane_Assist_Data1 declares this mode, see ford_tx_hook.
+// The tables must stay looser than the ones in opendbc/car/ford/values_pnw.py and lateral_angle_pnw.py.
+#define FORD_PATH_ANGLE_TO_CAN 2000.0f   // CAN units per rad
+#define FORD_PATH_OFFSET_TO_CAN 100.0f   // CAN units per m
+#define FORD_MAX_PATH_ANGLE 500          // 0.25 rad. Angle mode may use the full range of the signal
+#define FORD_MAX_PATH_OFFSET 100         // 1 m
+#define FORD_RESET_LATCH_FRAMES 60U      // 3 s at 20 Hz
+
+// desired_last +- the max change per frame (20 Hz) at this speed
+static bool ford_rate_check(int desired, int desired_last, const struct lookup_t rate_lookup, float to_can) {
+  const float fudged_speed = vehicle_speed_ms(safety.vehicle_speed.min) - 1.0f;
+  const int max_delta = limit_to_can(safety_interpolate(rate_lookup, fudged_speed), to_can, 1.0f);
+  return safety_max_limit_check(desired, desired_last + max_delta, desired_last - max_delta);
+}
+
+// true if the curvature is too far from the measured one
+static bool ford_curvature_error_check(int curvature) {
+  return (vehicle_speed_ms(safety.vehicle_speed.values[0]) > FORD_STEERING_LIMITS.curvature_error_min_speed) &&
+         safety_max_limit_check(curvature, safety.curvature_state.meas.max + FORD_STEERING_LIMITS.max_curvature_error + 1,
+                                safety.curvature_state.meas.min - FORD_STEERING_LIMITS.max_curvature_error - 1);
+}
+
+// Curvature part of a steering frame, all of it is a rate of change check
+static bool ford_curvature_rate_checks(int curvature, bool steer_control_enabled) {
+  // on top of the jerk limit of steer_curvature_cmd_checks
+  static const struct lookup_t FORD_CURVATURE_RATE_LOOKUP = {{5.0f, 16.0f, 25.0f}, {0.0025f, 0.0014f, 0.00018f}};
+
+  // Outside the error band steer_curvature_cmd_checks demands a jerk limited step towards the measured curvature, which can be larger
+  // than our table. openpilot knows only one of our samples, so the band of each of them counts, not only the widest band.
+  const bool error_near = (vehicle_speed_ms(safety.vehicle_speed.values[0]) > FORD_STEERING_LIMITS.curvature_error_min_speed) &&
+                          safety_max_limit_check(safety.curvature_state.desired_last, safety.curvature_state.meas.min + FORD_STEERING_LIMITS.max_curvature_error,
+                                                 safety.curvature_state.meas.max - FORD_STEERING_LIMITS.max_curvature_error);
+  const bool rate_violation = get_lateral_allowed() && steer_control_enabled && !error_near &&
+                              ford_rate_check(curvature, safety.curvature_state.desired_last, FORD_CURVATURE_RATE_LOOKUP, FORD_STEERING_LIMITS.curvature_to_can);
+  const bool cmd_violation = steer_curvature_cmd_checks(curvature, 0, steer_control_enabled, FORD_STEERING_LIMITS);
+  if (rate_violation) {
+    safety.curvature_state.desired_last = 0;
+  }
+  return rate_violation || cmd_violation;
+}
+
+// Lane_Assist_Data1 (0x3CA) has two senders, openpilot and the camera, and only one of them may reach the PSCM:
+// it changes its state on every frame when they are interleaved. lkafwd2pnw: openpilot has the PSCM from its own
+// Lane_Assist_Data1 or an accepted steering request on, see ford_fwd_hook.
+#define FORD_LKA_HOLD_FRAMES 7U            // camera frames at 33 Hz (~210 ms), well under the PSCM's 1 s receive timeout
+#define FORD_LC_STATUS_MAX_AGE_US 150000U  // 5 frames of the 33 Hz status
+
+// Safety check for all signals of LateralMotionControl and LateralMotionControl2, in CAN units with the offset removed
+static bool ford_lateral_cmd_checks(bool steer_control_enabled, int curvature, int curvature_rate, int path_angle, int path_offset) {
+  const bool lateral_allowed = get_lateral_allowed();
+  const bool angle_mode = safety.ford_angle_mode_engaged && lateral_allowed;
+
+  // *** checks that nothing relaxes ***
+  // No steering without authority, and all signals are 0 while not steering
+  const bool authority_violation = steer_control_enabled && !lateral_allowed;
+  const bool inactive_violation = !steer_control_enabled &&
+                                  ((curvature != 0) || (curvature_rate != 0) || (path_angle != 0) || (path_offset != 0));
+
+  // the range of the curvature rate signal is its limit
+  const float fudged_speed = safety_max_float(vehicle_speed_ms(safety.vehicle_speed.min) - 1.0f, 1.0f);
+  const float max_curvature = (ISO_LATERAL_ACCEL + (EARTH_G * AVERAGE_ROAD_ROLL)) / (fudged_speed * fudged_speed);
+  const int max_curvature_can = safety_min_int(limit_to_can(max_curvature, FORD_STEERING_LIMITS.curvature_to_can, 1.0f), FORD_STEERING_LIMITS.max_curvature);
+  const bool range_violation = safety_max_limit_check(curvature, max_curvature_can, -max_curvature_can) ||
+                               safety_max_limit_check(path_offset, FORD_MAX_PATH_OFFSET, -FORD_MAX_PATH_OFFSET) ||
+                               (!angle_mode && safety_max_limit_check(path_angle, FORD_MAX_PATH_ANGLE, -FORD_MAX_PATH_ANGLE));
+
+  // lmcrate2pnw: message rate, the check of rt_curvature_rate_limit_check, which counts the frames below
+  const uint32_t rt_msgs = safety.curvature_state.rt_msgs + safety.curvature_state.rt_msgs_prev;
+  const bool rt_violation = steer_control_enabled && ((int)rt_msgs > rt_max_msgs(FORD_STEERING_LIMITS.frequency));
+
+  bool violation = authority_violation || inactive_violation || range_violation || rt_violation;
+
+  // *** rate of change checks ***
+  bool rate_violation = false;
+  if (angle_mode && (curvature == 0)) {
+    // The path angle steers and there is no measurement of it. openpilot reports the curvature that it stands for,
+    // compare that one with the measured curvature. It is a second check on top of the limits on the path angle.
+    violation = violation || (steer_control_enabled && ford_curvature_error_check(safety.ford_shadow_curvature));
+    if (steer_control_enabled) {
+      SAFETY_UNUSED(rt_curvature_rate_limit_check(FORD_STEERING_LIMITS));
+    }
+    safety.curvature_state.desired_last = 0;
+  } else {
+    rate_violation = ford_curvature_rate_checks(curvature, steer_control_enabled);
+  }
+
+  if (steer_control_enabled) {
+    static const struct lookup_t FORD_PATH_ANGLE_RATE_LOOKUP = {{5.0f, 15.0f, 25.0f}, {0.003f, 0.0015f, 0.002f}};
+    static const struct lookup_t FORD_PATH_ANGLE_MODE_RATE_LOOKUP = {{10.0f, 15.0f, 25.0f}, {0.0561f, 0.04335f, 0.00918f}};
+    static const struct lookup_t FORD_PATH_OFFSET_RATE_LOOKUP = {{5.0f, 15.0f, 25.0f}, {0.05f, 0.025f, 0.01f}};
+
+    const bool path_angle_violation = ford_rate_check(path_angle, safety.ford_path_angle_last,
+                                                      angle_mode ? FORD_PATH_ANGLE_MODE_RATE_LOOKUP : FORD_PATH_ANGLE_RATE_LOOKUP, FORD_PATH_ANGLE_TO_CAN);
+    const bool path_offset_violation = ford_rate_check(path_offset, safety.ford_path_offset_last, FORD_PATH_OFFSET_RATE_LOOKUP, FORD_PATH_OFFSET_TO_CAN);
+    rate_violation = rate_violation || path_angle_violation || path_offset_violation;
+  }
+  safety.ford_path_angle_last = path_angle;
+  safety.ford_path_offset_last = path_offset;
+
+  // After a human turn openpilot starts again from a neutral frame: for 3 s the rate checks, and only these, are relaxed.
+  // controls_allowed on purpose, not lateral_allowed: openpilot sends neutral frames all the time while it does not steer,
+  // so with lateral authority only the latch would always be armed.
+  if (!safety.controls_allowed) {
+    safety.ford_reset_latch_frames = 0U;
+  } else if ((curvature == 0) && (path_angle == 0)) {
+    safety.ford_reset_latch_frames = FORD_RESET_LATCH_FRAMES;
+    rate_violation = false;
+  } else if (safety.ford_reset_latch_frames > 0U) {
+    safety.ford_reset_latch_frames -= 1U;
+    rate_violation = false;
+  } else {
+    // rate checks are active
+  }
+
+  violation = violation || rate_violation;
+  if (!violation) {
+    safety.curvature_state.desired_last = curvature;  // also after a relaxed rate check: this is what the PSCM gets
+    if (steer_control_enabled) {
+      safety.ford_lka_hold_frames = FORD_LKA_HOLD_FRAMES;
+      safety.ford_lc_held = true;
+    }
+  }
+  return violation;
+}
+
+// lkafwd2pnw (BluePilot d44919f3): Ford's own lane keeping aid while openpilot does not steer. The camera's
+// Lane_Assist_Data1 is forwarded only with the opt-in safety param bit (CAN FD only) and when
+//  - the PSCM's lane-centering status is fresh, and does not say active or ramp out,
+//  - openpilot sent no accepted steering request since that status,
+//  - openpilot sent no Lane_Assist_Data1 or steering request in the last FORD_LKA_HOLD_FRAMES camera frames.
+// The hold counts camera frames, not time, so a silent camera can not open a gap where both go out.
+static bool ford_fwd_hook(int bus_num, int addr) {
+  bool block_msg = false;
+  if ((bus_num == (int)FORD_CAM_BUS) && (addr == (int)FORD_Lane_Assist_Data1)) {
+    if (safety_get_ts_elapsed(safety_ts, safety.ford_lc_status_ts) > FORD_LC_STATUS_MAX_AGE_US) {
+      safety.ford_lc_status_seen = false;  // stays stale also after the timer wraps
+    }
+    block_msg = !safety_setup.ford_lka_fwd_available || !safety.ford_lc_status_seen || safety.ford_lc_held ||
+                (safety.ford_lka_hold_frames > 0U);
+    if (safety.ford_lka_hold_frames > 0U) {
+      safety.ford_lka_hold_frames -= 1U;
+    }
+    if (!block_msg) {
+      safety.ford_angle_mode_engaged = false;  // the PSCM no longer has the frame that declared it
+    }
+  }
+  return block_msg;
+}
+
 static void ford_rx_hook(const CANPacket_t *msg) {
+  // Signal: LatCtlSte_D_Stat (2 = active, 3 = ramp out)
+  if (msg_matches(msg, FORD_Lane_Assist_Data3_FD1, FORD_MAIN_BUS)) {
+    uint8_t lc_state = msg->data[2] & 0x7U;
+    safety.ford_lc_held = (lc_state == 2U) || (lc_state == 3U);
+    safety.ford_lc_status_seen = true;
+    safety.ford_lc_status_ts = safety_ts;
+  }
+
   // Update in motion state from standstill signal
   if (msg_matches(msg, FORD_DesiredTorqBrk, FORD_MAIN_BUS)) {
     // Signal: VehStop_D_Stat
@@ -115,6 +279,7 @@ static void ford_rx_hook(const CANPacket_t *msg) {
     // Signal: Veh_V_ActlEng
     float filtered_pcm_speed = (float)GET_BYTES_BE(msg, 6, 2) * 0.01f * KPH_TO_MS;
     UPDATE_VEHICLE_SPEED_2(filtered_pcm_speed);
+    speed_mismatch_check(filtered_pcm_speed);  // here too: angle mode does not use steer_curvature_cmd_checks
   }
 
   // Update vehicle yaw rate
@@ -143,8 +308,16 @@ static void ford_rx_hook(const CANPacket_t *msg) {
     // Signal: CcStat_D_Actl
     uint8_t cruise_state = msg->data[1] & 0x07U;
     bool cruise_engaged = (cruise_state == 4U) || (cruise_state == 5U);
+    // mads2pnw: 3 is standby, main on. A brake press goes there, only main off ends the lateral authority
+    safety.acc_main_on = (cruise_state == 3U) || cruise_engaged;
     pcm_cruise_check(cruise_engaged);
   }
+}
+
+// lightning-extra2pnw: the only Pro Power frame openpilot may send is "press, request ON", at a standstill.
+// 0x00 in byte 1 would be "request OFF".
+static bool ford_pro_power_check(const CANPacket_t *msg) {
+  return safety.vehicle_moving || (GET_BYTES_64_LE(msg, 0, 8) != 0x4000U);
 }
 
 static bool ford_tx_hook(const CANPacket_t *msg) {
@@ -163,6 +336,10 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
   };
 
   bool tx = true;
+
+  if ((msg->addr == FORD_PnwProPowerOnboard) && ford_pro_power_check(msg)) {
+    tx = false;
+  }
 
   // Safety check for ACCDATA accel and brake requests
   if (msg->addr == FORD_ACCDATA) {
@@ -195,11 +372,20 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
   // Note: Many other signals in this message are not relevant to safety (e.g. blinkers, wiper switches, high beam)
   // which we passthru in OP.
   if (msg->addr == FORD_Steering_Data_FD1) {
-    // Violation if resume button is pressed while controls not allowed, or
+    // Violation if a button that sets or resumes cruise is pressed while controls not allowed, or
     // if cancel button is pressed when cruise isn't engaged.
     const bool cancel_violation = GET_BIT(msg, 8U) && !safety.cruise_engaged_prev;   // Signal: CcAslButtnCnclPress (cancel)
-    const bool resume_violation = GET_BIT(msg, 25U) && !safety.controls_allowed;     // Signal: CcAsllButtnResPress (resume)
-    bool violation = cancel_violation || resume_violation;
+    // madsresume2pnw, gasset2pnw: resume and set- also with lateral authority only (after a brake press). Owner decision:
+    // openpilot resumes to the driver's own speed, or sets the speed the driver just reached with the accelerator.
+    const bool resume_violation = (GET_BIT(msg, 25U) ||                              // Signal: CcAsllButtnResPress (resume)
+                                   GET_BIT(msg, 28U)) && !get_lateral_allowed();     // Signal: CcAslButtnSetDecPress
+    // setgate2pnw: a set press engages ACC when it is in standby
+    const bool set_violation = (GET_BIT(msg, 21U) ||                                 // Signal: CcAslButtnCnclResPress
+                                GET_BIT(msg, 26U) ||                                 // Signal: CcAslButtnSetPress
+                                GET_BIT(msg, 27U) ||                                 // Signal: CcAslButtnSetIncPress
+                                GET_BIT(msg, 29U) ||                                 // Signal: CcAslButtnResIncPress
+                                GET_BIT(msg, 30U)) && !safety.controls_allowed;      // Signal: CcAslButtnResDecPress
+    bool violation = cancel_violation || resume_violation || set_violation;
 
     if (violation) {
       tx = false;
@@ -215,7 +401,14 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     uint8_t action = msg->data[0] >> 5;
     if (action != 0U) {
       tx = false;
+    } else {
+      safety.ford_lka_hold_frames = FORD_LKA_HOLD_FRAMES;
     }
+
+    // angle2pnw: angle mode and the curvature it stands for (1e-6 1/m) are in bits that no Ford signal uses,
+    // see create_lka_msg in opendbc/car/ford/fordcan_pnw.py
+    safety.ford_angle_mode_engaged = get_lateral_allowed() && GET_BIT(msg, 32U);
+    safety.ford_shadow_curvature = to_signed(GET_BYTES_BE(msg, 5, 2), 16) / 20;
   }
 
   // Safety check for LateralMotionControl action
@@ -227,15 +420,11 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     uint32_t raw_path_angle = GET_BYTES_BE(msg, 3, 2) >> 5;
     uint32_t raw_path_offset = GET_BYTES_BE(msg, 5, 2) >> 6;
 
-    // These signals are not yet tested with the current safety limits
-    bool violation = (raw_curvature_rate != FORD_INACTIVE_CURVATURE_RATE) || (raw_path_angle != FORD_INACTIVE_PATH_ANGLE) || (raw_path_offset != FORD_INACTIVE_PATH_OFFSET);
-
-    // Check angle error and steer_control_enabled
-    int desired_curvature = from_offset(raw_curvature, FORD_INACTIVE_CURVATURE);  // /FORD_STEERING_LIMITS.curvature_to_can to get real curvature
-    const bool curvature_violation = steer_curvature_cmd_checks(desired_curvature, 0, steer_control_enabled, FORD_STEERING_LIMITS);
-    violation = violation || curvature_violation;
-
-    if (violation) {
+    if (ford_lateral_cmd_checks(steer_control_enabled,
+                                from_offset(raw_curvature, FORD_INACTIVE_CURVATURE),
+                                from_offset(raw_curvature_rate, FORD_INACTIVE_CURVATURE_RATE),
+                                from_offset(raw_path_angle, FORD_INACTIVE_PATH_ANGLE),
+                                from_offset(raw_path_offset, FORD_INACTIVE_PATH_OFFSET))) {
       tx = false;
     }
   }
@@ -249,15 +438,11 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     uint32_t raw_path_angle = (GET_BYTES_BE(msg, 3, 2) >> 2) & 0x7FFU;
     unsigned int raw_path_offset = GET_BYTES_BE(msg, 4, 2) & 0x3FFU;
 
-    // These signals are not yet tested with the current safety limits
-    bool violation = (raw_curvature_rate != FORD_CANFD_INACTIVE_CURVATURE_RATE) || (raw_path_angle != FORD_INACTIVE_PATH_ANGLE) || (raw_path_offset != FORD_INACTIVE_PATH_OFFSET);
-
-    // Check angle error and steer_control_enabled
-    int desired_curvature = from_offset(raw_curvature, FORD_INACTIVE_CURVATURE);  // /FORD_STEERING_LIMITS.curvature_to_can to get real curvature
-    const bool curvature_violation = steer_curvature_cmd_checks(desired_curvature, 0, steer_control_enabled, FORD_STEERING_LIMITS);
-    violation = violation || curvature_violation;
-
-    if (violation) {
+    if (ford_lateral_cmd_checks(steer_control_enabled,
+                                from_offset(raw_curvature, FORD_INACTIVE_CURVATURE),
+                                from_offset(raw_curvature_rate, FORD_CANFD_INACTIVE_CURVATURE_RATE),
+                                from_offset(raw_path_angle, FORD_INACTIVE_PATH_ANGLE),
+                                from_offset(raw_path_offset, FORD_INACTIVE_PATH_OFFSET))) {
       tx = false;
     }
   }
@@ -268,25 +453,36 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
 static safety_config ford_init(uint16_t param) {
   // warning: quality flags are not yet checked in openpilot's CAN parser,
   // this may be the cause of blocked messages
+  #define FORD_COMMON_RX_CHECKS \
+    {.msg = {{FORD_BrakeSysFeatures, 0, 8, 50U, .max_counter = 15U}, { 0 }, { 0 }}}, \
+    /* FORD_EngVehicleSpThrottle2 has a counter that either randomly skips or by 2, likely ECU bug */ \
+    /* Some hybrid models also experience a bug where this checksum mismatches for one or two frames under heavy acceleration with ACC */ \
+    /* It has been confirmed that the Bronco Sport's camera only disallows ACC for bad quality flags, not counters or checksums, so we match that */ \
+    {.msg = {{FORD_EngVehicleSpThrottle2, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}}, \
+    {.msg = {{FORD_Yaw_Data_FD1, 0, 8, 100U, .max_counter = 255U}, { 0 }, { 0 }}}, \
+    /* These messages have no counter or checksum */ \
+    {.msg = {{FORD_EngBrakeData, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+    {.msg = {{FORD_EngVehicleSpThrottle, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+    {.msg = {{FORD_DesiredTorqBrk, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+
   static const RxCheck ford_rx_checks[] = {
-    {.msg = {{FORD_BrakeSysFeatures, 0, 8, 50U, .max_counter = 15U}, { 0 }, { 0 }}},
-    // FORD_EngVehicleSpThrottle2 has a counter that either randomly skips or by 2, likely ECU bug
-    // Some hybrid models also experience a bug where this checksum mismatches for one or two frames under heavy acceleration with ACC
-    // It has been confirmed that the Bronco Sport's camera only disallows ACC for bad quality flags, not counters or checksums, so we match that
-    {.msg = {{FORD_EngVehicleSpThrottle2, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},
-    {.msg = {{FORD_Yaw_Data_FD1, 0, 8, 100U, .max_counter = 255U}, { 0 }, { 0 }}},
-    // These messages have no counter or checksum
-    {.msg = {{FORD_EngBrakeData, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
-    {.msg = {{FORD_EngVehicleSpThrottle, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
-    {.msg = {{FORD_DesiredTorqBrk, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    FORD_COMMON_RX_CHECKS
+  };
+
+  // 33 Hz, measured on the Lightning
+  static const RxCheck ford_lka_fallback_rx_checks[] = {
+    FORD_COMMON_RX_CHECKS
+    {.msg = {{FORD_Lane_Assist_Data3_FD1, 0, 8, 33U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
 
   #define FORD_COMMON_TX_MSGS \
     {FORD_Steering_Data_FD1, 0, 8, .check_relay = false}, \
     {FORD_Steering_Data_FD1, 2, 8, .check_relay = false}, \
     {FORD_ACCDATA_3, 0, 8, .check_relay = true},          \
-    {FORD_Lane_Assist_Data1, 0, 8, .check_relay = true},  \
+    /* ford_fwd_hook alone forwards or blocks the camera's Lane_Assist_Data1 */ \
+    {FORD_Lane_Assist_Data1, 0, 8, .check_relay = true, .disable_static_blocking = true}, \
     {FORD_IPMA_Data, 0, 8, .check_relay = true},          \
+    {FORD_PnwProPowerOnboard, 0, 8, .check_relay = false}, \
 
 #ifdef ALLOW_DEBUG
   static const CanMsg FORD_CANFD_LONG_TX_MSGS[] = {
@@ -294,11 +490,26 @@ static safety_config ford_init(uint16_t param) {
     {FORD_ACCDATA, 0, 8, .check_relay = true},
     {FORD_LateralMotionControl2, 0, 8, .check_relay = true},
   };
+
+  static const CanMsg FORD_CANFD_LONG_LANE_CHANGE_TX_MSGS[] = {
+    FORD_COMMON_TX_MSGS
+    {FORD_ACCDATA, 0, 8, .check_relay = true},
+    {FORD_LateralMotionControl2, 0, 8, .check_relay = true},
+    {FORD_LaneChange_Disp, 0, 8, .check_relay = true},
+  };
 #endif
 
   static const CanMsg FORD_CANFD_STOCK_TX_MSGS[] = {
     FORD_COMMON_TX_MSGS
     {FORD_LateralMotionControl2, 0, 8, .check_relay = true},
+  };
+
+  // lanechgui2pnw (BluePilot e46b94c5): openpilot is the only sender of the cluster's lane-change display, check_relay
+  // blocks the camera's. Without the safety param bit the camera's one reaches the cluster.
+  static const CanMsg FORD_CANFD_STOCK_LANE_CHANGE_TX_MSGS[] = {
+    FORD_COMMON_TX_MSGS
+    {FORD_LateralMotionControl2, 0, 8, .check_relay = true},
+    {FORD_LaneChange_Disp, 0, 8, .check_relay = true},
   };
 
   static const CanMsg FORD_LONG_TX_MSGS[] = {
@@ -308,17 +519,26 @@ static safety_config ford_init(uint16_t param) {
   };
 
   const uint16_t FORD_PARAM_CANFD = 2;
+  const uint16_t FORD_PARAM_LKA_FALLBACK = 0x2000;    // pnw bit, CAN FD only: it has the PSCM's lane-centering status
+  const uint16_t FORD_PARAM_LANE_CHANGE_UI = 0x4000;  // BluePilot's bit, CAN FD only
   const bool ford_canfd = GET_FLAG(param, FORD_PARAM_CANFD);
+  const bool ford_lane_change_ui = GET_FLAG(param, FORD_PARAM_LANE_CHANGE_UI);
+  safety_setup.ford_lka_fwd_available = ford_canfd && GET_FLAG(param, FORD_PARAM_LKA_FALLBACK);
 
   safety_config ret;
   if (ford_canfd) {
-    ret = BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_STOCK_TX_MSGS);
+    ret = ford_lane_change_ui ? BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_STOCK_LANE_CHANGE_TX_MSGS) :
+                                BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_STOCK_TX_MSGS);
 #ifdef ALLOW_DEBUG
     const uint16_t FORD_PARAM_LONGITUDINAL = 1;
     if (GET_FLAG(param, FORD_PARAM_LONGITUDINAL)) {
-      ret = BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_LONG_TX_MSGS);
+      ret = ford_lane_change_ui ? BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_LONG_LANE_CHANGE_TX_MSGS) :
+                                  BUILD_SAFETY_CFG(ford_rx_checks, FORD_CANFD_LONG_TX_MSGS);
     }
 #endif
+    if (safety_setup.ford_lka_fwd_available) {
+      SET_RX_CHECKS(ford_lka_fallback_rx_checks, ret);
+    }
   } else {
     ret = BUILD_SAFETY_CFG(ford_rx_checks, FORD_LONG_TX_MSGS);
   }
@@ -329,6 +549,7 @@ static const safety_hooks ford_hooks = {
   .init = ford_init,
   .rx = ford_rx_hook,
   .tx = ford_tx_hook,
+  .fwd = ford_fwd_hook,
   .get_counter = ford_get_counter,
   .get_checksum = ford_get_checksum,
   .compute_checksum = ford_compute_checksum,

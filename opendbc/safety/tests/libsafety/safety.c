@@ -210,6 +210,60 @@ int get_curvature_meas_max(void){
   return safety.curvature_state.meas.max;
 }
 
+// mads2pnw: heartbeat_engaged_mads itself is only written by safety_heartbeat, as in the firmware
+bool get_controls_allowed_lateral(void){
+  return safety.controls_allowed_lateral;
+}
+
+void set_controls_allowed_lateral(bool c){
+  SAFETY_SET(controls_allowed_lateral, c);
+}
+
+uint32_t get_heartbeat_engaged_mads_mismatches(void){
+  return safety.heartbeat_engaged_mads_mismatches;
+}
+
+int get_mads_disengage_reason(void){
+  return (int)safety.mads.current_disengage.active_reason;
+}
+
+bool get_mads_system_enabled(void){
+  return safety.mads.system_enabled;
+}
+
+// the bits openpilot sends over USB 0xdf, the next set_safety_hooks applies them
+void set_mads_params(bool enable_mads, bool disengage_lateral_on_brake, bool pause_lateral_on_brake){
+  int alt_exp = 0;
+  if (enable_mads) {
+    alt_exp |= ALT_EXP_ENABLE_MADS;
+    if (disengage_lateral_on_brake) {
+      alt_exp |= ALT_EXP_MADS_DISENGAGE_LATERAL_ON_BRAKE;
+    } else if (pause_lateral_on_brake) {
+      alt_exp |= ALT_EXP_MADS_PAUSE_LATERAL_ON_BRAKE;
+    }
+  }
+  safety_alternative_experience(alt_exp);
+}
+
+// TEST HARNESS ONLY: MADS on in any safety mode, to cover the torque steering checks in lateral.h
+void mads_force_system_state(bool enabled){
+  current_copy = &safety_b;
+  mads_init(enabled ? ALT_EXP_ENABLE_MADS : 0U);
+  current_copy = &safety_a;
+  mads_init(enabled ? ALT_EXP_ENABLE_MADS : 0U);
+}
+
+static void set_acc_main_on_copy(bool c){
+  safety.acc_main_on = c;
+  mads_state_update(c, safety.controls_allowed, safety.brake_pressed || safety.regen_braking, safety.steering_disengage);
+}
+
+void set_acc_main_on(bool c){
+  current_copy = &safety_b;
+  set_acc_main_on_copy(c);
+  current_copy = &safety_a;
+  set_acc_main_on_copy(c);
+}
 
 // ***** car specific helpers *****
 
@@ -229,6 +283,8 @@ bool get_honda_fwd_brake(void){
 void init_tests(void){
   SAFETY_SET(safety_mode_cnt, 2U);  // avoid ignoring relay_malfunction logic
   safety_alternative_experience(0);
+  mads_force_system_state(false);
+  SAFETY_SET(heartbeat_engaged_mads_mismatches, 0U);
   set_timer(0);
   timer_step = 0;
   SAFETY_SET(ts_steer_req_mismatch_last, 0);

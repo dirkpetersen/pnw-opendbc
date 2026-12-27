@@ -1,5 +1,4 @@
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.interfaces import V_CRUISE_MAX
 from opendbc.car.tesla.values import CANBUS, CarControllerParams
 
 
@@ -29,9 +28,9 @@ class TeslaCANRaven:
     return self.packers[CANBUS.party].make_can_msg("DAS_steeringControl", CANBUS.party, values)
 
   def create_longitudinal_command(self, acc_state, accel, counter, v_ego, active, gas_pressed):
-    set_speed = max(v_ego * CV.MS_TO_KPH, 0)
-    if active:
-      set_speed = 0 if accel < 0 else V_CRUISE_MAX
+    # ravensetspeed2pnw: ported from commaai opendbc 901c1384 (#3314). Match the stock set speed: v_ego + accel, not
+    # 0 / V_CRUISE_MAX, which jerked after a gas override above the set speed. `active` is kept for the callers.
+    set_speed = min(max(v_ego + accel, 0) * CV.MS_TO_KPH, 400)
 
     if gas_pressed:
       self.jerk_upper = self.jerk_lower = 0.0

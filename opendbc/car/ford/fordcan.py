@@ -1,4 +1,7 @@
-from opendbc.car import CanBusBase
+from opendbc.car import CanBusBase, structs
+from opendbc.car.ford.values import FordFlags
+
+HUDControl = structs.CarControl.HUDControl
 
 
 class CanBus(CanBusBase):
@@ -125,8 +128,30 @@ def create_acc_msg(packer, CAN: CanBus, long_active: bool, gas: float, accel: fl
   return packer.make_can_msg("ACCDATA", CAN.main, values)
 
 
+def tja_status_not_steering(main_on: bool, hud_control, stock_values: dict) -> int:
+  """clusterstock2pnw: ACCDATA_3 Tja_D_Stat while openpilot is not steering. The ONE place for this choice; both
+  create_acc_ui_msg paths (here and fordcan_pnw.py) call it.
+
+  Now (owner 2026-12-20: keep today's look): upstream's 5/6 for openpilot's lane departure warning, else 1 (Standby)
+  with main on, else 0 (Off).
+  The other choice (ford-op/opendbc ceafafde) repeats the camera's own status, which on the Lightning is 0 (Off) in
+  99.99 % of frames. To use it, replace the return line with:
+    return int(stock_values["Tja_D_Stat"])
+  """
+  return (5 if hud_control.leftLaneDepart else 6 if hud_control.rightLaneDepart else 1) if main_on else 0
+
+
+def lkas_lines_not_steering(main_on: bool, hud_control, stock_values: dict) -> int:
+  """clusterstock2pnw: IPMA_Data LaActvStats_D_Dsply while openpilot is not steering; the twin of
+  tja_status_not_steering, same choice. Now (owner 2026-12-20): upstream's 0 with main on, else 3/15 for openpilot's
+  lane departure warning, else 30 (LA_Off). The other choice (ceafafde), the camera's own lane status:
+    return int(stock_values["LaActvStats_D_Dsply"])
+  """
+  return 0 if main_on else (3 if hud_control.leftLaneDepart else 15 if hud_control.rightLaneDepart else 30)
+
+
 def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw_alert: bool, standstill: bool,
-                      show_distance_bars: bool, hud_control, stock_values: dict):
+                      show_distance_bars: bool, hud_control, stock_values: dict, truck_gap: bool = False):
   """
   Creates a CAN message for the Ford IPC adaptive cruise, forward collision warning and traffic jam
   assist status.
@@ -142,17 +167,16 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
       status = 3  # ActiveInterventionLeft
     elif hud_control.rightLaneDepart:
       status = 4  # ActiveInterventionRight
+    elif CP.flags & FordFlags.CANFD:
+      # bluecruise2pnw (driver req 2026-07-11): value 7 lights the BlueCruise BLUE engaged display
+      # on CAN-FD clusters (DBC labels it "NotUsed_1"; meaning discovered by alan-polk/BluePilot,
+      # bp commits 4d48596b51/d8284baf0e). Same allowlisted 0x18A message, payload-only — no panda
+      # change; safety never inspects Tja_D_Stat. CAN (non-FD) Fords keep 2 (bp f52678e16f).
+      status = 7  # BlueCruise blue cluster display
     else:
       status = 2  # Active
-  elif main_on:
-    if hud_control.leftLaneDepart:
-      status = 5  # ActiveWarningLeft
-    elif hud_control.rightLaneDepart:
-      status = 6  # ActiveWarningRight
-    else:
-      status = 1  # Standby
   else:
-    status = 0    # Off
+    status = tja_status_not_steering(main_on, hud_control, stock_values)
 
   values = {s: stock_values[s] for s in [
     "HaDsply_No_Cs",
@@ -190,12 +214,15 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
     values.update({
       "AccStopStat_D_Dsply": 2 if standstill else 0,              # Stopping status text
       "AccMsgTxt_D2_Rq": 0,                                       # ACC text
-      "AccTGap_B_Dsply": 1 if show_distance_bars else 0,          # Show time gap control UI
       "AccFllwMde_B_Dsply": 1 if hud_control.leadVisible else 0,  # Lead indicator
       "AccStopMde_B_Dsply": 1 if standstill else 0,
       "AccWarn_D_Dsply": 0,                                       # ACC warning
-      "AccTGap_D_Dsply": hud_control.leadDistanceBars,            # Time gap
     })
+    if not truck_gap:  # fordgap2pnw: else the camera's own setting and bars stay
+      values.update({
+        "AccTGap_B_Dsply": 1 if show_distance_bars else 0,        # Show time gap control UI
+        "AccTGap_D_Dsply": hud_control.leadDistanceBars,          # Time gap
+      })
 
   # Forwards FCW alert from IPMA
   if fcw_alert:
@@ -236,17 +263,11 @@ def create_lkas_ui_msg(packer, CAN: CanBus, main_on: bool, enabled: bool, steer_
       lines += 20
     elif hud_control.rightLaneVisible:
       lines += 5
-  elif main_on:
-    lines = 0
   else:
-    if hud_control.leftLaneDepart:
-      lines = 3  # WarnLeft_NoRight
-    elif hud_control.rightLaneDepart:
-      lines = 15  # NoLeft_WarnRight
-    else:
-      lines = 30  # LA_Off
+    lines = lkas_lines_not_steering(main_on, hud_control, stock_values)
 
-  hands_on_wheel_dsply = 1 if steer_alert else 0
+  # openpilot's own steer alert wins; the camera's hands-off status fills in only while openpilot is not steering
+  hands_on_wheel_dsply = 1 if steer_alert else (0 if enabled else stock_values["LaHandsOff_D_Dsply"])
 
   values = {s: stock_values[s] for s in [
     "FeatConfigIpmaActl",
@@ -271,7 +292,8 @@ def create_lkas_ui_msg(packer, CAN: CanBus, main_on: bool, enabled: bool, steer_
   return packer.make_can_msg("IPMA_Data", CAN.main, values)
 
 
-def create_button_msg(packer, bus: int, stock_values: dict, cancel=False, resume=False, tja_toggle=False):
+def create_button_msg(packer, bus: int, stock_values: dict, cancel=False, resume=False, tja_toggle=False,
+                      set_inc=False, set_dec=False):
   """
   Creates a CAN message for the Ford SCCM buttons/switches.
 
@@ -290,18 +312,12 @@ def create_button_msg(packer, bus: int, stock_values: dict, cancel=False, resume
     "AslButtnOnOffCnclPress",
     "AslButtnOnOffPress",
     "LaSwtchPos_D_Stat",
-    "CcAslButtnCnclResPress",
     "CcAslButtnDeny_B_Actl",
     "CcAslButtnIndxDecPress",
     "CcAslButtnIndxIncPress",
     "CcAslButtnOffCnclPress",
     "CcAslButtnOnOffCncl",
     "CcAslButtnOnPress",
-    "CcAslButtnResDecPress",
-    "CcAslButtnResIncPress",
-    "CcAslButtnSetDecPress",
-    "CcAslButtnSetIncPress",
-    "CcAslButtnSetPress",
     "CcButtnOffPress",
     "CcButtnOnOffCnclPress",
     "CcButtnOnOffPress",
@@ -318,6 +334,16 @@ def create_button_msg(packer, bus: int, stock_values: dict, cancel=False, resume
     "CcAslButtnCnclPress": 1 if cancel else 0,      # CC cancel button
     "CcAsllButtnResPress": 1 if resume else 0,      # CC resume button
     "TjaButtnOnOffPress": 1 if tja_toggle else 0,   # LCA/TJA toggle button
+    # setgate2pnw: the set/resume variants are NOT passed through from the driver. ford.h blocks any frame
+    # carrying one without authority, so a copied driver press would drop openpilot's cancel. Each frame
+    # carries only the button openpilot presses; the driver's own frames still reach the car (fwd hook).
+    # icbm2pnw / gasset2pnw: SET +/- taps steer or set the STOCK ACC set speed.
+    "CcAslButtnSetIncPress": 1 if set_inc else 0,
+    "CcAslButtnSetDecPress": 1 if set_dec else 0,
+    "CcAslButtnSetPress": 0,
+    "CcAslButtnResIncPress": 0,
+    "CcAslButtnResDecPress": 0,
+    "CcAslButtnCnclResPress": 0,
   })
   return packer.make_can_msg("Steering_Data_FD1", bus, values)
 

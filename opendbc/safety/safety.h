@@ -8,6 +8,7 @@
 #include "opendbc/safety/longitudinal.h"
 #include "opendbc/safety/declarations.h"
 #include "opendbc/safety/can.h"
+#include "opendbc/safety/pnw/mads.h"
 
 // all the safety modes
 #include "opendbc/safety/modes/defaults.h"
@@ -183,6 +184,7 @@ static bool rx_msg_safety_check(const CANPacket_t *msg,
   bool valid = is_msg_valid(index);
   if (!valid) {
     exit_controls();
+    mads_exit_controls(MADS_DISENGAGE_REASON_LAG);
   }
   return valid;
 }
@@ -196,6 +198,9 @@ static bool rx_hook_copy(const CANPacket_t *msg) {
 
   // Handles gas, brake, and regen paddle
   generic_rx_checks();
+
+  // mads2pnw: after generic_rx_checks, so it sees controls_allowed after a brake press
+  mads_state_update(safety.acc_main_on, safety.controls_allowed, safety.brake_pressed || safety.regen_braking, safety.steering_disengage);
 
   // the relay malfunction hook runs on all incoming rx messages.
   // check all applicable tx msgs for liveness on sending bus.
@@ -285,6 +290,7 @@ static void tick_copy(void) {
     if (status->lagging || !is_msg_valid(i)) {
       rx_checks_invalid = true;
       exit_controls();
+      mads_exit_controls(MADS_DISENGAGE_REASON_LAG);
     }
   }
 
@@ -301,6 +307,8 @@ static void heartbeat_check_copy(void) {
   } else {
     safety.heartbeat_engaged_mismatches = 0U;
   }
+
+  mads_heartbeat_check();
 }
 
 static void relay_malfunction_set(void) {
@@ -374,6 +382,7 @@ static int set_hooks_copy(uint16_t mode, uint16_t param) {
   safety = (SafetyState){
     .heartbeat_engaged = safety.heartbeat_engaged,
     .heartbeat_engaged_mismatches = safety.heartbeat_engaged_mismatches,
+    .heartbeat_engaged_mads = safety.heartbeat_engaged_mads,
   };
 
   safety_config cfg = {0};
@@ -396,6 +405,13 @@ static int set_hooks_copy(uint16_t mode, uint16_t param) {
   safety_setup.current_safety_config.tx_msgs = cfg.tx_msgs;
   safety_setup.current_safety_config.tx_msgs_len = cfg.tx_msgs_len;
   safety_setup.current_safety_config.disable_forwarding = cfg.disable_forwarding;
+
+  // mads2pnw: refuse the MADS bits outside the Ford and the Raven's internal HW3 panda (the one that steers),
+  // so panda safety does not depend on the host's own gate. The host sends the alternative experience before the mode.
+  const bool mads_capable = (mode == SAFETY_FORD) ||
+                            ((mode == SAFETY_TESLA_LEGACY) && GET_FLAG(param, TESLA_LEGACY_FLAG_HW3) &&
+                             !GET_FLAG(param, TESLA_LEGACY_FLAG_EXTERNAL_PANDA));
+  mads_init(mads_capable ? (uint32_t)safety_setup.alternative_experience : 0U);
   return set_status;
 }
 
@@ -421,6 +437,7 @@ bool safety_tx_hook(CANPacket_t *msg) {
 }
 
 int safety_fwd_hook(int bus_num, int addr) {
+  safety_ts = microsecond_timer_get();  // lkafwd2pnw: ford_fwd_hook checks the age of a message
   current_copy = &safety_b;
   int destination_bus_b = fwd_hook_copy(bus_num, addr);
   current_copy = &safety_a;
@@ -439,9 +456,11 @@ void safety_tick(void) {
   (void)safety_redundancy_check(safety_states_equal());
 }
 
-void safety_heartbeat(bool engaged) {
+void safety_heartbeat(bool engaged, bool engaged_mads) {
   safety_a.state.heartbeat_engaged = engaged;
   safety_b.state.heartbeat_engaged = engaged;
+  safety_a.state.heartbeat_engaged_mads = engaged_mads;
+  safety_b.state.heartbeat_engaged_mads = engaged_mads;
 }
 
 void safety_alternative_experience(int alt_exp) {

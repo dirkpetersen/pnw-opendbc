@@ -287,6 +287,16 @@ class CarStateBase(ABC):
     self.cluster_min_speed = 0.0  # min speed before dropping to 0
     self.secoc_key: bytes = b"00" * 16
 
+    # pnw: what upstream's CarState has no field for. openpilot's card publishes these on each car in carStatePnw (custom.capnp),
+    # with the same enum names there. The defaults mean that the car does not decode it.
+    self.tesla_autopilot: str = "unavailable"         # fsdguard2pnw: unavailable, taccOnly, selected, stockSteering, missing
+    self.speed_cluster_unit: str = "unknown"          # truckdecode2pnw: unknown, mph, kph. The unit in which the cluster shows the set speed
+    # fordtsr2pnw: the number on the traffic sign, NOT converted: the unit flag of the car follows its cluster, not the sign
+    self.speed_limit_sign: float = 0.0                # 0 unless the status is valid
+    self.speed_limit_sign_status: str = "unavailable" # unavailable, valid, noLimit, stale
+    self.lead_object_dist: float = float("nan")       # autostart2pnw: m, Ford's own lead object, NaN = none
+    self.lead_obstacle: bool = False                  # autostart2pnw: Ford has a near object in front that is not a vehicle
+
     Q = [[0.0, 0.0], [0.0, 100.0]]
     R = 0.3
     A = [[1.0, DT_CTRL], [0.0, 1.0]]

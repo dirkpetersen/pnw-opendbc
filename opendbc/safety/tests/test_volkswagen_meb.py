@@ -263,7 +263,7 @@ class TestVolkswagenMebSafety(TestVolkswagenMebSafetyBase):
 
   def test_reengage_resets_heartbeat_mismatches(self):
     # openpilot refuses RESUME, then engages with SET right before the heartbeat check would time out the RESUME
-    self.safety.safety_heartbeat(False)
+    self.safety.safety_heartbeat(False, False)
     self._rx(self._tsk_status_msg(False, main_switch=True))
     for button in ("resume", "set"):
       self._rx(self._button_msg(_set=(button == "set"), resume=(button == "resume"), bus=0))

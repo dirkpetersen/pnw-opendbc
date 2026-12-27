@@ -18,6 +18,8 @@ class CarControllerParams:
   ACC_CONTROL_STEP = 2  # ACCDATA, 50Hz
   LKAS_UI_STEP = 100    # IPMA_Data, 1Hz
   ACC_UI_STEP = 20      # ACCDATA_3, 5Hz
+  TJA_PRESS_FRAMES = 10  # tjapress2pnw: TJA toggle press held this many frames (a real press is ~5 SCCM frames)
+  TJA_PRESS_STEP = 110   # tjapress2pnw: then paused, one press per 1.1 s
   BUTTONS_STEP = 5      # Steering_Data_FD1, 10Hz, but send twice as fast
 
   STEER_DRIVER_ALLOWANCE = 1.0  # Driver intervention threshold, Nm
@@ -42,6 +44,8 @@ class CarControllerParams:
 class FordSafetyFlags(IntFlag):
   LONG_CONTROL = 1
   CANFD = 2
+  LKA_FALLBACK = 0x2000  # lkafwd2pnw: forward the camera's Lane_Assist_Data1 while openpilot is not steering (ford.h)
+  LANE_CHANGE_UI = 0x4000  # lanechgui2pnw: openpilot, not the camera, sends the cluster's lane-change display 0x4D6 (ford.h)
 
 
 class FordFlags(IntFlag):
@@ -61,6 +65,13 @@ class Footnote(Enum):
   FOCUS = CarFootnote(
     "Refers only to the Focus Mk4 (C519) available in Europe/China/Taiwan/Australasia, not the Focus Mk3 (C346) in " +
     "North and South America/Southeast Asia.",
+    Column.MODEL,
+  )
+  LIGHTNING = CarFootnote(
+    "REQUIRES the BluePilot Lightning Coupler (https://bluepilot.dev/) in addition to the Ford Q4 harness. " +
+    "Without it the truck throws Traction Control / Park Assist / One Pedal Drive errors whenever openpilot " +
+    "is not running (commaai/openpilot#30302, still open upstream — which is why comma hides this car from " +
+    "its own docs). With the coupler fitted the Lightning is driven daily on this fork.",
     Column.MODEL,
   )
 
@@ -112,11 +123,13 @@ class FordCANFDPlatformConfig(FordPlatformConfig):
 
 @dataclass
 class FordF150LightningPlatform(FordCANFDPlatformConfig):
-  def init(self):
-    super().init()
-
-    # Don't show in docs until this issue is resolved. See https://github.com/commaai/openpilot/issues/30302
-    self.car_docs = []
+  # PNW: upstream clears car_docs here so the Lightning never appears in CARS.md, pending
+  # commaai/openpilot#30302 (Ford Q4 harness triggers Traction Control / Park Assist / One Pedal
+  # Drive errors while openpilot is NOT running). That issue is still open, but this fork exists
+  # to drive this exact vehicle, so we keep the entry and carry the caveat as Footnote.LIGHTNING
+  # instead of hiding the car (the coupler from bluepilot.dev resolves it). The suppression is
+  # deliberately NOT reinstated -- see Footnote.LIGHTNING for the required hardware.
+  pass
 
 
 class CAR(Platforms):
@@ -155,7 +168,7 @@ class CAR(Platforms):
     CarSpecs(wheelbase=3.69, steerRatio=17.0),
   )
   FORD_F_150_LIGHTNING_MK1 = FordF150LightningPlatform(
-    [FordCarDocs("Ford F-150 Lightning 2022-23", "Co-Pilot360 Assist 2.0")],
+    [FordCarDocs("Ford F-150 Lightning 2022-25", "Co-Pilot360 Assist 2.0", footnotes=[Footnote.LIGHTNING])],
     CarSpecs(wheelbase=3.70, steerRatio=16.9),
   )
   FORD_FOCUS_MK4 = FordPlatformConfig(
@@ -307,6 +320,12 @@ FW_QUERY_CONFIG = FwQueryConfig(
     (Ecu.shiftByWire, 0x732, None),   # Gear Shift Module
     (Ecu.debug, 0x7d0, None),         # Accessory Protocol Interface Module
   ],
+  # BluePilot: 2025 F-150 Lightning EPS at 0x730 responds to Mazda's UDS query
+  # but not to Ford's auxiliary (bus 0) query. Mark EPS non-essential for MK1
+  # so the missing Ford-tagged EPS response doesn't block matching. The unique
+  # TL38-2D053-AD (ABS) + RB5T-14D049-AB (radar) FWs still identify MK1 cleanly.
+  non_essential_ecus={Ecu.eps: [CAR.FORD_F_150_LIGHTNING_MK1]},
+  # End BluePilot
   # Custom fuzzy fingerprinting function using platform and model year hints
   match_fw_to_car_fuzzy=match_fw_to_car_fuzzy,
 )

@@ -136,7 +136,7 @@ class TestHeartbeat(common.SafetyTestBase):
 
   def test_engaged_mismatch(self):
     for engaged in (True, False):
-      self.safety.safety_heartbeat(engaged)
+      self.safety.safety_heartbeat(engaged, False)
       self.safety.set_controls_allowed(True)
       for _ in range(3):
         self.assertTrue(self.safety.get_controls_allowed())

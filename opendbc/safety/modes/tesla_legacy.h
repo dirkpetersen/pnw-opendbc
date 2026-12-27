@@ -3,6 +3,10 @@
 
 #include "opendbc/safety/declarations.h"
 
+// safety param flags, also read by set_hooks_copy (mads2pnw)
+#define TESLA_LEGACY_FLAG_EXTERNAL_PANDA 4U
+#define TESLA_LEGACY_FLAG_HW3 32U
+
 // Model S/X before the 2021 refresh. The powertrain bus is on a second (external) panda,
 // which runs this mode with the external panda flag.
 // The stock AEB and LKAS state is shared with the tesla mode, see SafetyState.
@@ -40,7 +44,7 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
   // Brake pressed
   if ((external_panda && msg_matches(msg, 0x1f8U, 0U)) ||
       (!external_panda && msg_matches(msg, 0x20aU, chassis_bus))) {
-    safety.brake_pressed = ((msg->data[0] >> 2) & 0x03U) == 2U;
+    safety.brake_pressed = ((msg->data[0] >> 2) & 0x03U) != 1U;
   }
 
   // Cruise
@@ -54,6 +58,9 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
                           (cruise_state == 6U) ||  // PRE_FAULT
                           (cruise_state == 7U);    // PRE_CANCEL
     safety.vehicle_moving = cruise_state != 3U;  // STANDSTILL
+    // teslamads2pnw: ACC main is on in every state but OFF(0) and FAULT(5). A brake press and a stalk cancel both go to
+    // STANDBY(1), measured on the Raven. Revoke only: the rising edge does not engage lateral (pnw/mads.h).
+    safety.acc_main_on = (cruise_state != 0U) && (cruise_state != 5U);
     pcm_cruise_check(cruise_engaged);
   }
 
@@ -176,15 +183,13 @@ static bool tesla_legacy_fwd_hook(int bus_num, int addr) {
 }
 
 static safety_config tesla_legacy_init(uint16_t param) {
-  const uint16_t TESLA_FLAG_EXTERNAL_PANDA = 4;
   const uint16_t TESLA_FLAG_HW1 = 8;
   const uint16_t TESLA_FLAG_HW2 = 16;
-  const uint16_t TESLA_FLAG_HW3 = 32;
 
-  const bool external_panda = GET_FLAG(param, TESLA_FLAG_EXTERNAL_PANDA);
+  const bool external_panda = GET_FLAG(param, TESLA_LEGACY_FLAG_EXTERNAL_PANDA);
   const bool hw1 = GET_FLAG(param, TESLA_FLAG_HW1);
   const bool hw2 = GET_FLAG(param, TESLA_FLAG_HW2);
-  const bool hw3 = GET_FLAG(param, TESLA_FLAG_HW3);
+  const bool hw3 = GET_FLAG(param, TESLA_LEGACY_FLAG_HW3);
 
   safety_setup.tesla_legacy_external_panda = external_panda;
   safety_setup.tesla_legacy_hw1 = hw1;

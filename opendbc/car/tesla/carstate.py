@@ -1,9 +1,137 @@
 import copy
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, structs
+from opendbc.car import Bus, structs, create_button_events
+from opendbc.car.battstatus_pnw import TESLA_FIELDS, BattStatus
+from opendbc.car.carlog import carlog
+from opendbc.car.holdoff_pnw import HoldOffGate
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
+from opendbc.car.pnw_vehicle import PnwVehicle
 from opendbc.car.tesla.values import DBC, CANBUS, GEAR_MAP, STEER_THRESHOLD, TeslaFlags, TeslaLegacyParams, CAR, LEGACY_CARS
+
+ButtonType = structs.CarState.ButtonEvent.Type
+
+
+# steerdebounce2pnw: separate the EPS's engage-handover artifact from a real steering inhibit.
+#
+# The Tesla EPS reports EAC_INHIBITED for a few frames while it hands the rack over from
+# EAC_AVAILABLE to EAC_ACTIVE at engage. carstate mapped ANY EAC_INHIBITED to steerFaultTemporary,
+# which is a SOFT_DISABLE event -- so that artifact produced a "Steering Temporarily Unavailable"
+# alert and an enabled->softDisabling->enabled flip at engage.
+#
+# The discriminator is the ERROR CODE, not the duration. Surveyed over ~18,600 EPAS frames across
+# four segments (2026-09-03, archived under drives/2026-09-03/hotspot-drive-tesla/, decoder
+# eac_runs.py): the only inhibited run near an engage was 4 frames carrying EAC_ERROR_IDLE -- the
+# EPS saying "inhibited, no reason". Every real inhibit observed (2026-08-31 seg58, driver override)
+# ran 19-20 frames and carried EAC_ERROR_HANDS_ON.
+#
+# So: a CODED inhibit is a real fault and is reported INSTANTLY, with no debounce and no added
+# latency -- strictly better than delaying every inhibit as the first cut did. Only the UNCODED
+# (IDLE) class, which is the artifact class, is filtered.
+#
+# The uncoded filter is a leaky counter rather than a consecutive count, on review: a consecutive
+# count that resets on one clean frame means an uncoded inhibit flapping faster than the threshold
+# is NEVER reported, however long it lasts. Rising 3 / decaying 1 makes anything above ~25% duty
+# ratchet up instead of hiding, and holds the fault ~300 ms after the last inhibit rather than
+# clearing on the first healthy sample (fail-safe for a fault flag is to hold, not to clear).
+# 10 consecutive uncoded frames still reports at frame 10, i.e. ~100 ms.
+EAC_IDLE_RISE = 3            # per uncoded-inhibit tick
+EAC_IDLE_DECAY = 1           # per healthy tick
+EAC_IDLE_REPORT = 30         # -> 10 consecutive uncoded ticks (~100 ms at the 100 Hz carState rate)
+EAC_IDLE_CAP = 60            # bounds the hold to ~300 ms after the last uncoded inhibit
+
+
+def next_steer_fault_temporary(count: int, inhibited: bool, err_idle: bool) -> tuple[bool, int]:
+  """(report_fault, new_count) for steerFaultTemporary.
+
+  `inhibited` = eacStatus is EAC_INHIBITED. `err_idle` = eacErrorCode is EAC_ERROR_IDLE (no reason
+  given). A coded inhibit reports immediately and does not touch the counter.
+  """
+  if inhibited and not err_idle:
+    return True, 0
+  count = min(count + EAC_IDLE_RISE, EAC_IDLE_CAP) if inhibited else max(count - EAC_IDLE_DECAY, 0)
+  return count >= EAC_IDLE_REPORT, count
+
+
+# teslastalk2pnw: the speed-control stalk (STW_ACTN_RQ 0x45, chassis bus) as a driver-reachable "off".
+#
+# After teslamads2pnw a brake leaves the Raven steering with TACC in STANDBY, and a stalk CANCEL leaves
+# DI_cruiseState in STANDBY too -- so from the steering-only state a cancel produces NO state change and the
+# only exits were a firm steer or pull-then-push. The lever itself is readable and passive (read-only, no TX,
+# no panda change: 0x45 already reaches carstate, TurnIndLvr_Stat is read from it on the Model X).
+#
+# WHAT THE LOGS PROVE (166 rlogs, 2026-08-31 .. 09-27; drives/2026-09-28/tesla-stalk-decode/DRIVE_REPORT.md):
+#   SpdCtrlLvr_Stat raw value -> lever position -> observed effect on DI_cruiseState (0x368):
+#     2  RWD     pull toward driver   STANDBY -> ENABLED (engage/resume) in 29 of 32 presses from STANDBY (the 3 others: 1 FAULT, 2 at 41 m/s)
+#     1  FWD     push away            ENABLED -> STANDBY 10 ms after the frame, no brake, openpilot disabled 15 ms
+#                                     after -- ONE press in the whole corpus, so "cancel" is proven for the ENGAGED
+#                                     state by n=1; its effect from STANDBY is NOT observed (inferred: the lever
+#                                     position is the sensor, independent of DI state).
+#     4/8   UP_2ND/DN_2ND, 16/32 UP_1ST/DN_1ST   speed +/-: no state change while ENABLED.
+#   The DBC's UP_1ST/DN_1ST are the speed-adjust detents, NOT cancel/engage as the feasibility doc guessed.
+# Only FWD and RWD are emitted; every other value (speed detents, idle, SNA) reads as "no button".
+# Byte 0 was 0x40 (idle) / 0x41 / 0x42 ... in every frame: the Inv bit (7) was never set, VSL_Enbl_Rq (6) always.
+STALK_FWD = 1
+STALK_RWD = 2
+STALK_BUTTONS = {STALK_FWD: ButtonType.mainCruise, STALK_RWD: ButtonType.resumeCruise}
+
+
+def stalk_button_code(raw: int) -> int:
+  """The stalk value that becomes a ButtonEvent: FWD (1), RWD (2) or 0 for anything else."""
+  raw = int(raw)
+  return raw if raw in STALK_BUTTONS else 0
+
+
+# teslastalk2pnw: the EPS refusal detector (Fable finding 2, CLAUDE.md Rule 2).
+#
+# Steering-only (MADS lateral through a brake) commands angle while DI_cruiseState is STANDBY. Whether the EPS
+# ACCEPTS those commands in that state has never been observed on this car. If it does not, eacStatus stays
+# AVAILABLE, nothing steers, and LatControlAngle's saturation uses steer_limited_by_safety on Tesla, so no alert
+# ever fired. This turns "openpilot is commanding lateral alone and the EPS is not ACTIVE" into steerFaultTemporary
+# (SOFT_DISABLE: with hands off >= 1.5 s it ends lateral-only, chime but no text; with the wheel touched it is
+# steerTempUnavailableSilent and re-fires every 51 frames. The angle command stops within one frame either way).
+#
+# THRESHOLD, from the logs (166 rlogs, 482,584 frames with latActive, EPAS_sysStatus 0x370 at 100 Hz on bus 0):
+# 31 latActive rising edges; eacStatus reached ACTIVE in 25-204 ms (median 43 ms, p99 159 ms); the longest run of
+# consecutive latActive frames with eacStatus != ACTIVE anywhere in the corpus was 15 frames (0.15 s), 21 frames
+# counting from the latActive edge. 50 frames (0.5 s) is > 3x the longest observed run. CAVEAT: every one of those
+# runs is an engage handover or a driver override -- steering-only steady state has never been recorded.
+EPS_REFUSAL_FRAMES = 50
+EPS_LOG_HOLDOFF_FRAMES = 200   # teslastalk2b: 2 s at 100 Hz -- the log-line hold-off for a flapping verdict
+
+
+def next_eps_refusal(count: int, lateral_only_commanded: bool, eac_active: bool) -> tuple[bool, int]:
+  """(refused, new_count). Consecutive frames of "lateral-only commanded and eacStatus != ACTIVE"."""
+  if not lateral_only_commanded or eac_active:
+    return False, 0
+  count = min(count + 1, EPS_REFUSAL_FRAMES)
+  return count >= EPS_REFUSAL_FRAMES, count
+
+
+# fsdguard2pnw: the Raven's stock Autosteer/FSD and openpilot must not both be selected (owner, 2026-11-23). Evidence:
+# drives/2026-11-23/tesla-fsd-detection/FSD-SIGNAL-ANALYSIS.md -- 0x399 autopilotStatus read 1 in every TACC-only drive,
+# 2 while FSD was armed and 6 while the stock system steered; stock 0x488 on the autopilot-party bus went from type 0 to 1
+# in the same windows. Only "status 1 and type 0" is clean. Everything else, including a missing or stale frame, is not.
+# The names are those of CarStatePnw.TeslaAutopilot in openpilot's custom.capnp. "unavailable" = not decoded on this car.
+def tesla_autopilot_state(status: int, steer_type: int, fresh: bool) -> str:
+  if not fresh:
+    return "missing"
+  if steer_type != 0 or status >= 3:
+    return "stockSteering"
+  return "taccOnly" if status == 1 else "selected"
+
+
+def frame_fresh(cp, name: str) -> bool:
+  """The parser's own alive check for one frame: received, and not older than its learned timeout (about 10 periods)."""
+  return cp.message_states[cp.dbc.name_to_msg[name].address].valid(cp._last_update_nanos, False)
+
+
+def _bms_msgs(dbc_name: str) -> list:
+  """chargelog2pnw: the BattStatus messages this DBC has, with nan frequency (CANParser raises on an unknown name)."""
+  from opendbc.can.parser import DBC as _DBC
+  known = _DBC(dbc_name).name_to_msg
+  return [(m, float("nan")) for m in sorted({f[0] for f in TESLA_FIELDS.values()}) if m in known]
+
 
 class CarState(CarStateBase):
   def __init__(self, CP):
@@ -35,6 +163,22 @@ class CarState(CarStateBase):
     self.cruise_enabled_prev = False
 
     self.hands_on_level = 0
+    self.eac_idle_cnt = 0        # steerdebounce2pnw: leaky counter for UNCODED inhibits only
+    self.pnw = PnwVehicle(CP)    # teslastalk2pnw: capability view (no fingerprint checks in the feature code)
+    self.stalk_prev = 0          # teslastalk2pnw: previous FWD/RWD/0 stalk code
+    self.eps_refusal_cnt = 0     # teslastalk2pnw: consecutive lateral-only-commanded && !EAC_ACTIVE frames
+    self.eps_refused = False     # teslastalk2pnw: the detector's verdict (card.py logs it)
+    self.eps_log_gate = HoldOffGate(EPS_LOG_HOLDOFF_FRAMES, initial=False)  # teslastalk2b: log hold-off (not the verdict)
+    self.eps_log_frame = 0
+    self.eac_status_raw = None   # teslastalk2pnw: EPAS_eacStatus / eacErrorCode as last read, for the log record
+    # chargelog2pnw: BMS SoC + lifetime kWh counters -> /dev/shm BattStatus. Only with the capability (HW3, the legacy
+    # update path that reads the powertrain bus); elsewhere nothing is built and the ces_events record says "unsupported".
+    self.batt = BattStatus(TESLA_FIELDS) if self.pnw.battery_status else None
+    self.eac_error_raw = None
+    # teslastalk2pnw: written by CarController.update every frame ("openpilot is commanding lateral WITHOUT being
+    # fully engaged"); the carstate side cannot see carControl, and the detector needs to know it is the
+    # steering-only state (not a normal engage, not a driver override) that is being judged.
+    self.lat_only_commanded = False
     self.das_control = None
 
   def update_autopark_state(self, autopark_state: str, cruise_enabled: bool):
@@ -76,10 +220,15 @@ class CarState(CarStateBase):
 
     eac_status = self.can_define.dv["EPAS3S_sysStatus"]["EPAS3S_eacStatus"].get(int(epas_status["EPAS3S_eacStatus"]), None)
     ret.steerFaultPermanent = eac_status == "EAC_FAULT"
-    ret.steerFaultTemporary = eac_status == "EAC_INHIBITED"
+    eac_error_code = self.can_define.dv["EPAS3S_sysStatus"]["EPAS3S_eacErrorCode"].get(int(epas_status["EPAS3S_eacErrorCode"]), None)
+    # steerdebounce2pnw: a CODED inhibit is a real fault -> reported instantly, no added latency.
+    # Only the UNCODED (EAC_ERROR_IDLE) class -- the engage-handover artifact -- is filtered.
+    # steerFaultPermanent (EAC_FAULT) and steeringDisengage below stay instant: the first is a real
+    # rack fault, the second is the panda-mirrored hard override. Neither may be delayed.
+    ret.steerFaultTemporary, self.eac_idle_cnt = next_steer_fault_temporary(
+      self.eac_idle_cnt, eac_status == "EAC_INHIBITED", eac_error_code == "EAC_ERROR_IDLE")
 
     # FSD disengages using union of handsOnLevel (slow overrides) and high angle rate faults (fast overrides, high speed)
-    eac_error_code = self.can_define.dv["EPAS3S_sysStatus"]["EPAS3S_eacErrorCode"].get(int(epas_status["EPAS3S_eacErrorCode"]), None)
     ret.steeringDisengage = self.hands_on_level >= 3 or (eac_status == "EAC_INHIBITED" and
                                                          eac_error_code == "EAC_ERROR_HIGH_ANGLE_RATE_SAFETY")
 
@@ -155,6 +304,20 @@ class CarState(CarStateBase):
     # Brake pedal
     ret.brakePressed = cp_chassis.vl["BrakeMessage"]["driverBrakeStatus"] == 2
 
+    # teslayaw2pnw: yaw rate (rad/s, positive = LEFT / counter-clockwise, the Ford convention controlsd's
+    # kActl = yawRate / vEgo expects). Without this carState.yawRate stayed at the capnp default 0.0, so every
+    # yaw-derived steering number on the Raven (kActl, achLat, peakAchLat, kErr) was a confident zero.
+    # Same frame the brake bit above rides on (0x20a on the chassis bus, 50 Hz): bits 32..43 LE, raw 2000 = 0.
+    # The upper nibble of byte 5 is a separate 4-bit counter (steps by 1 on every frame), so the field is exactly
+    # 12 bits. Verified on 7 Raven rlogs (2026-08-31 .. 09-07) against livePose.angularVelocityDevice.z (NEGATED:
+    # the device frame is z-down) and the steering-angle sign -- see the teslayaw2pnw commit message.
+    # HW3 only: that is the only platform it was measured on. Every other Tesla keeps the default, and the
+    # pnw capability view (PnwVehicle.yaw_rate_source) tells telemetry that 0.0 there is no reading.
+    # A missing BrakeMessage is not hidden here: the parser alive-checks it (brakePressed already reads it), so
+    # its loss surfaces as a CAN error rather than as a frozen yaw rate.
+    if self.CP.carFingerprint == CAR.TESLA_MODEL_S_HW3:
+      ret.yawRate = cp_chassis.vl["BrakeMessage"]["ESP_yawRate"]
+
     # Steering wheel
     if self.CP.carFingerprint == CAR.TESLA_MODEL_S_HW3:
       epas_status = cp_party.vl["EPAS_sysStatus"]
@@ -170,10 +333,34 @@ class CarState(CarStateBase):
 
     eac_status = self.can_defines["EPAS_sysStatus"]["EPAS_eacStatus"].get(int(epas_status["EPAS_eacStatus"]), None)
     ret.steerFaultPermanent = eac_status == "EAC_FAULT"
-    ret.steerFaultTemporary = eac_status == "EAC_INHIBITED"
+    eac_error_code = self.can_defines["EPAS_sysStatus"]["EPAS_eacErrorCode"].get(int(epas_status["EPAS_eacErrorCode"]), None)
+    # steerdebounce2pnw: a CODED inhibit is a real fault -> reported instantly, no added latency.
+    # Only the UNCODED (EAC_ERROR_IDLE) class -- the engage-handover artifact -- is filtered.
+    # steerFaultPermanent (EAC_FAULT) and steeringDisengage below stay instant: the first is a real
+    # rack fault, the second is the panda-mirrored hard override. Neither may be delayed.
+    ret.steerFaultTemporary, self.eac_idle_cnt = next_steer_fault_temporary(
+      self.eac_idle_cnt, eac_status == "EAC_INHIBITED", eac_error_code == "EAC_ERROR_IDLE")
+    # teslastalk2pnw: EPS not following a lateral-only command -> the same steerFaultTemporary path.
+    if self.pnw.eps_refusal_alert:
+      self.eac_status_raw, self.eac_error_raw = int(epas_status["EPAS_eacStatus"]), int(epas_status["EPAS_eacErrorCode"])
+      refused, self.eps_refusal_cnt = next_eps_refusal(self.eps_refusal_cnt, self.lat_only_commanded,
+                                                       eac_status == "EAC_ACTIVE")
+      # teslastalk2b: the verdict can flip every ~0.51 s (wheel touched -> steerTempUnavailableSilent re-fires); the log
+      # line is held off to once per EPS_LOG_HOLDOFF_FRAMES with the suppressed flips counted. The verdict is untouched.
+      self.eps_log_frame += 1
+      out = self.eps_log_gate.step(refused, self.eps_log_frame)
+      if out is not None:
+        n = f" ({out[1]} flips suppressed)" if out[1] else ""
+        if refused and out[1] == 0:
+          carlog.error(f"teslastalk2pnw: EPS REFUSAL -- lateral-only commanded {EPS_REFUSAL_FRAMES} frames, eacStatus={eac_status} errorCode={eac_error_code}")
+        elif refused:
+          carlog.error(f"teslastalk2pnw: EPS REFUSAL{n} -- now refused, eacStatus={eac_status} errorCode={eac_error_code}")
+        else:
+          carlog.error(f"teslastalk2pnw: EPS refusal cleared{n}")
+      self.eps_refused = refused
+      ret.steerFaultTemporary = ret.steerFaultTemporary or refused
 
     # FSD disengages using union of handsOnLevel (slow overrides) and high angle rate faults (fast overrides, high speed)
-    eac_error_code = self.can_defines["EPAS_sysStatus"]["EPAS_eacErrorCode"].get(int(epas_status["EPAS_eacErrorCode"]), None)
     ret.steeringDisengage = self.hands_on_level >= 3 or (eac_status == "EAC_INHIBITED" and
                                                          eac_error_code == "EAC_ERROR_HIGH_ANGLE_RATE_SAFETY")
 
@@ -215,19 +402,50 @@ class CarState(CarStateBase):
     else:
       ret.seatbeltUnlatched = cp_chassis.vl["SDM1"]["SDM_bcklDrivStatus"] != 1
 
+    # Blindspot (bsm2pnw) — Tesla's own rear blind-spot warning (computed by the Autopilot computer
+    # from the rear repeater cameras + ultrasonics), broadcast as AutopilotStatus (0x399) on the
+    # chassis bus. 2-bit fields: 0=NO_WARNING, 1/2=WARNING, 3=SNA. Only an actual warning counts as
+    # occupied; 0/SNA read as clear, so behaviour degrades to the pre-BSM baseline if the car stops
+    # emitting warnings. The message is EXPLICITLY subscribed in get_can_parsers (HW3 only), so a
+    # total loss of 0x399 surfaces as a CAN error instead of a silent always-clear — a silent clear
+    # would defeat the DesireHelper lane-change gate while looking protected.
+    if self.CP.carFingerprint == CAR.TESLA_MODEL_S_HW3:
+      bsm = cp_chassis.vl["AutopilotStatus"]
+      ret.leftBlindspot = bsm["DAS_blindSpotRearLeft"] in (1, 2)
+      ret.rightBlindspot = bsm["DAS_blindSpotRearRight"] in (1, 2)
+
     # AEB
     ret.stockAeb = cp_ap_pt.vl["DAS_control"]["DAS_aebEvent"] == 1
 
     # LKAS
     ret.stockLkas = cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"] == 2  # LANE_KEEP_ASSIST
+    # fsdguard2pnw: who may steer. The frames are already alive-checked by can_valid; this also names the case.
+    if self.pnw.fsd_guard:
+      self.tesla_autopilot = tesla_autopilot_state(
+        int(cp_chassis.vl["AutopilotStatus"]["autopilotStatus"]),
+        int(cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"]),
+        frame_fresh(cp_chassis, "AutopilotStatus") and frame_fresh(cp_ap_party, "DAS_steeringControl"))
 
     # Stock Autosteer should be off (includes FSD)
     # ret.invalidLkasSetting = cp_ap_party.vl["DAS_settings"]["DAS_autosteerEnabled"] != 0
 
     # Buttons # ToDo: add Gap adjust button
+    # teslastalk2pnw: the speed-control stalk. FWD (push) -> mainCruise, RWD (pull) -> resumeCruise; see the
+    # STALK_* notes above for what the logs prove. selfdrived turns a mainCruise press while steering-only into
+    # "everything off"; a resumeCruise press cancels a pending off-request (the pull re-engages).
+    if self.pnw.stalk_cruise_buttons:
+      # F3 (Fable): a set Inv bit (bit 7, "SpdCtrlLvrStat_Inv") means the lever value is not valid -> no button.
+      # Never set in 95,479 logged frames; this only makes the decode honour the flag.
+      inv = cp_chassis.vl["STW_ACTN_RQ"]["SpdCtrlLvrStat_Inv"]
+      stalk = 0 if inv else stalk_button_code(cp_chassis.vl["STW_ACTN_RQ"]["SpdCtrlLvr_Stat"])
+      ret.buttonEvents = create_button_events(stalk, self.stalk_prev, STALK_BUTTONS)
+      self.stalk_prev = stalk
 
     # Messages needed by carcontroller
     self.das_control = copy.copy(cp_ap_pt.vl["DAS_control"])
+
+    if self.batt is not None:
+      self.batt.update(cp_pt)   # chargelog2pnw: telemetry only, never raises
 
     return ret
 
@@ -237,9 +455,16 @@ class CarState(CarStateBase):
       return {
         Bus.party: CANParser(DBC[CP.carFingerprint][Bus.party], [], CANBUS.party),
         Bus.ap_party: CANParser(DBC[CP.carFingerprint][Bus.party], [], CANBUS.autopilot_party),
-        Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CANBUS.powertrain),
+        # chargelog2pnw: the BMS energy frames, nan frequency = NOT alive-checked (telemetry must never make the car
+        # undriveable). Only where the pt DBC has them (tesla_powertrain: HW2/HW3); elsewhere BattStatus turns off, logged.
+        Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], _bms_msgs(DBC[CP.carFingerprint][Bus.pt]), CANBUS.powertrain),
         Bus.ap_pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CANBUS.autopilot_powertrain),
-        Bus.chassis: CANParser(DBC[CP.carFingerprint][Bus.chassis], [], CANBUS.chassis if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else CANBUS.party),
+        # bsm2pnw: explicitly subscribe AutopilotStatus (0x399, blind-spot) on the HW3 Raven so its
+        # absence trips can_valid (CAN error) instead of silently reading as "no blindspot". freq=0
+        # keeps the parser's learned-frequency timeout (same as every other legacy message).
+        Bus.chassis: CANParser(DBC[CP.carFingerprint][Bus.chassis],
+                               [("AutopilotStatus", 0)] if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else [],
+                               CANBUS.chassis if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else CANBUS.party),
       }
 
     return {
