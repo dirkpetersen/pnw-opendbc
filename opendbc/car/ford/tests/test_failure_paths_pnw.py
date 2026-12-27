@@ -97,9 +97,10 @@ def test_bad_accel_is_no_accel(logged, bad):
 
 @pytest.mark.parametrize("bad", [NAN, INF, -INF])
 @pytest.mark.parametrize("pitch", [-0.01, 0., 0.015])
-@pytest.mark.parametrize("braking", [False, True])
-def test_bad_accel_is_no_accel_with_smoother_brake_lights(logged, braking, pitch, bad):
-  """Neon 5: the rule read the raw request. -inf set the brake bits and took the gas off, NaN kept the bits on up a slope"""
+@pytest.mark.parametrize("braking,pending", [(False, False), (True, False), (True, True)])
+def test_bad_accel_is_no_accel_with_smoother_brake_lights(logged, braking, pending, pitch, bad):
+  """Neon 5: the rule read the raw request. -inf set the brake bits and took the gas off, NaN kept the bits on up a slope,
+  +inf up a slope let a pending switch of the toggle through in the braking"""
   def run(accel):
     ci = _truck()
     ci.CC._motor_first_capable, ci.CC._read_motor_first = True, lambda: None
@@ -107,7 +108,9 @@ def test_bad_accel_is_no_accel_with_smoother_brake_lights(logged, braking, pitch
     ci.CS.regen_cap, ci.CS.regen_cap_why, ci.CS.batt_limit = -2000., "", ""
     _run(ci, _cc(accel=-1.5 if braking else 0.), 100)
     assert ci.CC.brake_request is braking and ci.CC._motor_first
-    return [m for m in _run(ci, _cc(accel=accel, pitch=pitch), 100) if m[0] == 0x186], ci.CC.brake_request, ci.CC._motor_first_gas_off, ci.CC.gas
+    ci.CC._motor_first = not pending
+    sent = [m for m in _run(ci, _cc(accel=accel, pitch=pitch), 100) if m[0] == 0x186]
+    return sent, ci.CC.brake_request, ci.CC._motor_first, ci.CC._motor_first_gas_off, ci.CC.gas
   assert run(bad) == run(0.)
   assert sum("accel is not finite" in line for line in logged) == 1, logged
 

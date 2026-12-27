@@ -154,12 +154,16 @@ static bool ford_curvature_table_check(int curvature, bool steer_control_enabled
 #define FORD_LKA_HOLD_FRAMES 7U            // camera frames at 33 Hz (~210 ms), well under the PSCM's 1 s receive timeout
 #define FORD_LC_STATUS_MAX_AGE_US 150000U  // 5 frames of the 33 Hz status
 
-// Also called from the rx hook, so that an old reference is gone long before the timer wraps
+// The states of the steering check: the last curvature, path angle and path offset, and the time of the frame that had them. Only two
+// things move them: an accepted steering frame, and their age here. No refused frame, no Lane_Assist_Data1 and no received message does.
+// Also called from the rx hook, so that an old reference is gone long before the timer wraps.
 static void ford_expire_references(void) {
   if (safety_get_ts_elapsed(safety_ts, safety.ford_accepted_ts) > FORD_REFERENCE_MAX_AGE_US) {
     safety.curvature_state.desired_last = 0;
     safety.ford_path_angle_last = 0;
     safety.ford_path_offset_last = 0;
+    // 3 steps from 0 are right from now on, also after the timer wraps
+    safety.ford_accepted_ts = safety_ts - FORD_THREE_STEPS_US;
   }
 }
 
@@ -168,8 +172,10 @@ static bool ford_lateral_cmd_checks(bool steer_control_enabled, int curvature, i
   ford_expire_references();
 
   const bool lateral_allowed = get_lateral_allowed();
-  // a frame with a curvature is no angle mode frame, whatever was declared
-  const bool angle_mode = safety.ford_angle_mode_engaged && lateral_allowed && (curvature == 0);
+  // A frame with a curvature is no angle mode frame, whatever was declared. While the PSCM still has a curvature neither is one without:
+  // the way to 0 is a ramp inside the curvature limits or a frame that does not steer.
+  const int curvature_last = safety.curvature_state.desired_last;
+  const bool angle_mode = safety.ford_angle_mode_engaged && lateral_allowed && (curvature == 0) && (curvature_last == 0);
 
   // *** checks that nothing relaxes ***
   // All signals are 0 while not steering. Steering without authority is refused by steer_curvature_cmd_checks, there is no angle mode then
@@ -183,7 +189,6 @@ static bool ford_lateral_cmd_checks(bool steer_control_enabled, int curvature, i
   bool violation = inactive_violation || range_violation;
 
   // *** curvature checks ***
-  const int curvature_last = safety.curvature_state.desired_last;
   bool curvature_violation = false;
   if (angle_mode) {
     // The path angle steers and there is no measurement of it. openpilot reports the curvature that it stands for,
@@ -232,9 +237,8 @@ static bool ford_lateral_cmd_checks(bool steer_control_enabled, int curvature, i
       safety.ford_lc_held = true;
     }
   } else {
-    // A refused frame moves no reference. Only a curvature that is itself refused while authority is there starts again from 0, as in
-    // steer_curvature_cmd_checks
-    safety.curvature_state.desired_last = (curvature_violation && lateral_allowed) ? 0 : curvature_last;
+    // A refused frame moves no reference. steer_curvature_cmd_checks starts again from 0, but the PSCM still has the last one
+    safety.curvature_state.desired_last = curvature_last;
     violation = true;
   }
   return violation;

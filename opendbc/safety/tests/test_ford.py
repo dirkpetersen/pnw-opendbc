@@ -1376,7 +1376,7 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
             for _ in range(frames):   # refused for another signal than the curvature
               self.assertFalse(self._send_can(**{**last, "path_offset": 101}, after_us=gap_us // (frames + 1)))
             if gap_us > 2**32:
-              self.safety.set_timer(self.now + 2_000_000)
+              self.safety.set_timer((self.now + 2_000_000) & 0xFFFFFFFF)
               self._rx(self._speed_msg(5.))
             self.safety.set_controls_allowed(True)
             after_us = gap_us - frames * (gap_us // (frames + 1))
@@ -1386,8 +1386,7 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
               ramp = {"path_angle": 3 * angle_delta, "path_offset": 3 * offset_delta}
               self.assertFalse(self._send_can(**{**ramp, "path_angle": 3 * angle_delta + 1}, after_us=0))
               self.assertFalse(self._send_can(**{**ramp, "path_offset": 3 * offset_delta + 1}, after_us=0))
-              if gap_us < 2**32:
-                self.assertTrue(self._send_can(**ramp, after_us=0))
+              self.assertTrue(self._send_can(**ramp, after_us=0))
 
   def test_no_full_lock_after_a_silent_host(self):
     """Neon 2: full lock at 7 m/s, no frame for 60 s, then the same command on the freeway"""
@@ -1500,6 +1499,97 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
     self.assertFalse(self._send_can(path_angle=-500, after_us=0))
     self.assertTrue(self._send_can(path_angle=800, after_us=0))
 
+  def test_no_jump_from_a_curvature_to_angle_mode(self):
+    """Round 4: the angle mode bit skipped the curvature checks, so the curvature went to 0 in one frame, or in two with a refused one before"""
+    # speed, curvature, path angle of the jump: Neon's two cases and Carbon's two
+    for speed, last, path_angle in ((26., 200, -19), (9.9, 1000, -113), (25., 300, -19), (12., 1000, -104)):
+      for sign in (-1, 1):
+        for refused_first in (None, {"curvature": 700 * sign}, {"curvature": -last * sign}, {"curvature": 0, "path_angle": path_angle * sign}):
+          with self.subTest(speed=speed, last=last, sign=sign, refused_first=refused_first):
+            self._start(speed)
+            for curvature in range(5, last + 5, 5):
+              meas = sign * (0 if speed < 10. else curvature) / self.DEG_TO_CAN
+              self._reset_curvature_measurement(meas, speed)
+              self.assertTrue(self._send_can(curvature=sign * curvature))
+            if refused_first is not None:
+              self.assertFalse(self._send_can(**refused_first, after_us=1000))
+            self._tx(self._lka_angle_msg(True, shadow_curvature=meas))
+            for value in (path_angle, 0):
+              self.assertFalse(self._send_can(path_angle=sign * value))
+              self.assertEqual(self.safety.get_desired_curvature_last(), sign * last)
+            # Neon, older: refused, then a small one of the other sign
+            self.assertFalse(self._send_can(curvature=-sign))
+            # openpilot changes with a frame that does not steer, then angle mode is there at once
+            self.assertTrue(self._tx(self._lat_ctl_msg(False, 0, 0, 0, 0, increment_timer=False)))
+            self.assertTrue(self._send_can(path_angle=sign * path_angle))
+
+  def test_what_moves_the_reference(self):
+    """Every event against every value of the reference: only an accepted frame and the age move it"""
+    angle_delta, offset_delta = self._path_deltas(5.)
+    unit = 1 / self.PATH_ANGLE_DEG_TO_CAN
+
+    def frame(**can):
+      self.assertFalse(self._send_can(**can, after_us=0))
+
+    def no_authority(send):
+      self.safety.set_controls_allowed(False)
+      send()
+      self.safety.set_controls_allowed(True)
+
+    def bad_lka():
+      msg = self._lka_angle_msg(True)
+      msg[0].data[0] |= 1 << 5
+      self.assertFalse(self._tx(msg))
+
+    def old(then_us):
+      self.now = (self.now + 751_000) & 0xFFFFFFFF
+      self.safety.set_timer(self.now)
+      self._rx(self._speed_msg(5.))
+      self.now += then_us - 50_000   # _send_can adds it
+
+    for angle_mode in (False, True):
+      ref = {"curvature": 0 if angle_mode else 50, "path_angle": 5 * angle_delta, "path_offset": 5 * offset_delta}
+      zero = dict.fromkeys(ref, 0)
+      delta = {"path_angle": self._path_deltas(5., angle_mode)[0], "path_offset": offset_delta}
+      if not angle_mode:
+        delta["curvature"] = self._get_max_curvature_table_delta_can(5.)
+      events = {
+        "none": (lambda: None, ref),
+        "refused curvature": (lambda: frame(curvature=999), ref),
+        "refused path angle": (lambda: frame(path_angle=1001), ref),
+        "refused path offset": (lambda: frame(path_offset=101), ref),
+        "refused neutral": (frame, ref),
+        "refused not steering": (lambda: self.assertFalse(self._tx(self._lat_ctl_msg(False, 0, unit, 0, 0, increment_timer=False))), ref),
+        "refused for authority": (lambda ref=ref: no_authority(lambda: frame(**ref)), ref),
+        "authority away and back": (lambda: no_authority(lambda: None), ref),
+        "Lane_Assist_Data1 off": (lambda: self._tx(self._lka_angle_msg(False)), ref),
+        "Lane_Assist_Data1 on": (lambda: self._tx(self._lka_angle_msg(True)), ref),
+        "Lane_Assist_Data1 refused": (bad_lka, ref),
+        "camera Lane_Assist_Data1": (lambda: self.safety.safety_fwd_hook(2, MSG_Lane_Assist_Data1), ref),
+        "received": (lambda: self._reset_curvature_measurement(0, 5.), ref),
+        "not steering": (lambda: self.assertTrue(self._tx(self._lat_ctl_msg(False, 0, 0, 0, 0, increment_timer=False))), zero),
+        "not steering, no authority": (lambda: no_authority(lambda: self.assertTrue(
+          self._tx(self._lat_ctl_msg(False, 0, 0, 0, 0, increment_timer=False)))), zero),
+        "too old": (lambda: old(0), zero),
+        "too old, then silent": (lambda: old(200_000), zero),
+      }
+      for name, (event, expected) in events.items():
+        steps = 3 if name.startswith("too old") else 1
+        for signal in delta:
+          for over in (1, 0):
+            with self.subTest(angle_mode=angle_mode, event=name, signal=signal, over=over):
+              self._start(5., angle_mode)
+              for i in range(1, 6):
+                can = {k: v * i // 5 for k, v in ref.items()}
+                self.assertTrue(self._send_can(**can))
+              event()
+              self._tx(self._lka_angle_msg(angle_mode))
+              self.assertEqual(self.safety.get_desired_curvature_last(), expected["curvature"])
+              # the curvature check has no steps, the path signals have
+              value = expected[signal] + (1 if signal == "curvature" else steps) * delta[signal] + over
+              self.assertEqual(not over, self._send_can(**{**expected, signal: value}))
+              self.assertEqual(self.safety.get_desired_curvature_last(), value if signal == "curvature" and not over else expected["curvature"])
+
   def test_refused_burst_buys_no_step(self):
     """Neon N1: 7 refused frames 1 ms apart, 50 of them and then one after the message rate check ends, full lock at 10 m/s"""
     self._start(25., True)
@@ -1551,9 +1641,9 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
         self.assertTrue(self._send_can(curvature=20, path_angle=1))
         self.assertFalse(self._send_can(curvature=40, **refused))
         self.assertEqual(self.safety.get_desired_curvature_last(), 20)
-        # a curvature that is refused itself starts again from 0, this is upstream's rule
+        # also one that is refused for the curvature itself: the PSCM still has the old one
         self.assertFalse(self._send_can(curvature=900, path_angle=1))
-        self.assertEqual(self.safety.get_desired_curvature_last(), 0)
+        self.assertEqual(self.safety.get_desired_curvature_last(), 20)
 
   def test_each_of_the_two_speeds_ends_the_controls(self):
     """Neon N2 and Carbon C1: in angle mode the limits follow the speed of 0x415, so a wrong one must not wait for the other message"""
