@@ -1,6 +1,8 @@
+import math
 import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus
+from opendbc.car.carlog import carlog
 from opendbc.car.lateral import apply_steer_angle_limits_vm
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.tesla.teslacan import TeslaCAN
@@ -20,6 +22,7 @@ class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP):
     super().__init__(dbc_names, CP)
     self.apply_angle_last = 0
+    self._nonfinite_logged: set[str] = set()
     self.packer = CANPacker(dbc_names[Bus.party])
     self.tesla_can = TeslaCAN(CP, self.packer)
 
@@ -36,6 +39,13 @@ class CarController(CarControllerBase):
       from opendbc.car.tesla.interface import CarInterface
       self.VM = VehicleModel(CarInterface.get_non_essential_params("TESLA_MODEL_S_HW3"))
 
+  def _finite(self, name: str, value: float) -> bool:
+    """A NaN or inf ends card in the CAN packer. Logged once per drive."""
+    if not math.isfinite(value) and name not in self._nonfinite_logged:
+      self._nonfinite_logged.add(name)
+      carlog.error(f"the requested {name} is not finite ({value}), no control with it")
+    return math.isfinite(value)
+
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
     can_sends = []
@@ -43,7 +53,7 @@ class CarController(CarControllerBase):
     # Tesla EPS enforces disabling steering on heavy lateral override force.
     # When enabling in a tight curve, we wait until user reduces steering force to start steering.
     # Canceling is done on rising edge and is handled generically with CC.cruiseControl.cancel
-    lat_active = CC.latActive and CS.hands_on_level < 3
+    lat_active = CC.latActive and CS.hands_on_level < 3 and self._finite("steeringAngleDeg", actuators.steeringAngleDeg)
     # teslastalk2pnw: tell carstate whether we are commanding lateral WITHOUT full engagement (steering-only), for
     # the EPS-refusal detector. Uses the effective lat_active so a driver override (hands_on_level >= 3) is not judged.
     CS.lat_only_commanded = bool(lat_active and not CC.enabled)
@@ -66,7 +76,8 @@ class CarController(CarControllerBase):
     if self.CP.openpilotLongitudinalControl:
       if self.frame % 4 == 0:
         state = 13 if CC.cruiseControl.cancel else 4  # 4=ACC_ON, 13=ACC_CANCEL_GENERIC_SILENT
-        accel = float(np.clip(actuators.accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
+        accel = actuators.accel if self._finite("accel", actuators.accel) else 0.
+        accel = float(np.clip(accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
         cntr = (self.frame // 4) % 8
         can_sends.append(self.tesla_can.create_longitudinal_command(state, accel, cntr, CS.out.vEgo, CC.longActive, CS.out.gasPressed))
 

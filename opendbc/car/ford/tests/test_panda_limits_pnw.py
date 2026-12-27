@@ -24,7 +24,6 @@ def test_the_panda_accepts_every_command(limits, seed, lag):
   CP = structs.CarParams(carFingerprint=CAR.FORD_F_150_LIGHTNING_MK1, flags=int(FordFlags.CANFD))
   safety.set_safety_hooks(structs.CarParams.SafetyModel.ford, int(FordSafetyFlags.CANFD))
   safety.init_tests()
-  safety.set_controls_allowed(True)
 
   t = 0
   v, target_v, measured, want, last = 5., 5., 0., 0., 0.
@@ -51,6 +50,8 @@ def test_the_panda_accepts_every_command(limits, seed, lag):
                           ("EngVehicleSpThrottle2", {"Veh_V_ActlEng": v_can, "VehVActlEng_D_Qf": 3}),
                           ("Yaw_Data_FD1", {"VehYaw_W_Actl": measured * v, "VehYawWActl_D_Qf": 3})):
         assert safety.safety_rx_hook(packer.make_can_msg_safety(msg, 0, values))
+    if step == 0:
+      safety.set_controls_allowed(True)   # the two speeds must agree before
     command = apply_ford_curvature_limits(want, last, samples[lag], v_can / 3.6, True, CP, limits)
     near_limit += command != want
     ok = safety.safety_tx_hook(packer.make_can_msg_safety("LateralMotionControl2", 0, {
@@ -71,11 +72,11 @@ def test_older_yaw_sample_at_the_edge_of_the_error_band(limits, v):
   CP = structs.CarParams(carFingerprint=CAR.FORD_F_150_LIGHTNING_MK1, flags=int(FordFlags.CANFD))
   safety.set_safety_hooks(structs.CarParams.SafetyModel.ford, int(FordSafetyFlags.CANFD))
   safety.init_tests()
-  safety.set_controls_allowed(True)
   v_can = round(v * 3.6, 2)
   for _ in range(6):
     safety.safety_rx_hook(packer.make_can_msg_safety("BrakeSysFeatures", 0, {"Veh_V_ActlBrk": v_can, "VehVActlBrk_D_Qf": 3}))
   safety.safety_rx_hook(packer.make_can_msg_safety("EngVehicleSpThrottle2", 0, {"Veh_V_ActlEng": v_can, "VehVActlEng_D_Qf": 3}))
+  safety.set_controls_allowed(True)
 
   t, blocked = 0, []
   last_can = min(150, int(2.2 / v ** 2 * 50000))

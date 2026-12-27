@@ -77,9 +77,10 @@ import openpilot.cereal.messaging as messaging
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
 
-# DBC ``LatCtlPath_An_Actl`` (rad) — panda safety uses the same in ``ford.h``; PSCM enforces in firmware.
+# DBC ``LatCtlPath_An_Actl`` is [-0.5|0.5235] rad on the wire, and the wire gets our value NEGATED: with a max of 0.5235 here,
+# +0.501 went out as -0.501, wrapped in its 11 bits and was +0.523, full lock to the wrong side (recorded in 000002f4 seg 2).
 FORD_DBC_PATH_ANGLE_MIN = -0.5
-FORD_DBC_PATH_ANGLE_MAX = 0.5235
+FORD_DBC_PATH_ANGLE_MAX = 0.5
 
 
 # PSCM d_ref (m) vs speed (m/s) — 6 points; above ~55.6 m/s use plateau + optional cap to 5 m.

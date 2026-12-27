@@ -40,9 +40,6 @@ def apply_ford_curvature_limits(apply_curvature: float, apply_curvature_last: fl
                                 lat_active: bool, CP, limits=FORD_SAFETY_ANGLE_LIMITS) -> float:
   """All curvature limits of ford.h, in its order, for the stock path and the 4-signal path. `limits`: a table of our own, not looser
   than the one of the panda."""
-  if not math.isfinite(apply_curvature):  # goes through every limit below and then raises in the CAN packer
-    carlog.error("fordlat2pnw: the requested curvature is not finite, 0 is used")
-    apply_curvature = 0.
   if CP.flags & FordFlags.CANFD:
     # before the error clip: when the truck turns harder than this, the panda demands that the command follows the measured curvature
     accel_limit = CANFD_MAX_LATERAL_ACCEL / (max(v_ego_raw, 1) ** 2)

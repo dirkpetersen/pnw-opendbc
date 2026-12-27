@@ -136,7 +136,8 @@ static void mads_state_update(bool op_acc_main, bool op_allowed, bool is_braking
 
 // madsheartbeat2pnw: 1 Hz, the mirror of the controls_allowed watchdog. Only ever REVOKES.
 static void mads_heartbeat_check(void) {
-  if (safety.controls_allowed_lateral && !safety.heartbeat_engaged_mads) {
+  // a request that waits for the brake release would become lateral authority later
+  if ((safety.controls_allowed_lateral || safety.mads.controls_requested_lateral) && !safety.heartbeat_engaged_mads) {
     safety.heartbeat_engaged_mads_mismatches += 1U;
     if (safety.heartbeat_engaged_mads_mismatches >= 3U) {
       mads_exit_controls(MADS_DISENGAGE_REASON_HEARTBEAT_ENGAGED_MISMATCH);

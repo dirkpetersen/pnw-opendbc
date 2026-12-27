@@ -100,11 +100,10 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
     self.safety.set_controls_allowed(allowed)
 
   def _ramp_path(self, path_angle, path_offset=0., curvature=0.):
-    """Repeat the same request until it passes: refused frames move the reference at the rate limit"""
-    self.safety.set_timer_step(50000)  # 20 Hz, for the message rate check
-    passed = any(self._tx(self._lat_ctl_msg(True, path_offset, path_angle, curvature, 0)) for _ in range(100))
-    self.safety.set_timer_step(0)
-    self.assertTrue(passed, f"{path_angle=} {path_offset=} never passed")
+    """From a neutral frame to the values in 100 steps, all inside the rate limits below 6 m/s"""
+    self.assertTrue(self._tx(self._lat_ctl_msg(False, 0, 0, 0, 0)))
+    for i in range(1, 101):
+      self.assertTrue(self._tx(self._lat_ctl_msg(True, path_offset * i / 100, path_angle * i / 100, curvature, 0)), (i, path_angle, path_offset))
 
   def _get_max_curvature_delta_relaxed_can(self, speed):
     # flipped fudge, this is the least movement toward the error bounds safety requires
@@ -414,8 +413,8 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
 
   def test_curvature_violation(self):
     # If violation occurs, curvature cmd is blocked until reset to 0
-    self.safety.set_controls_allowed(True)
     self._reset_curvature_measurement(0, 27.)
+    self.safety.set_controls_allowed(True)
     # table: over the table only. jerk: over both
     table_can, jerk_can = self._get_max_curvature_table_delta_can(27.), self._get_max_curvature_delta_can(27.)
     self.assertLess(table_can, jerk_can)
@@ -457,8 +456,8 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
         self.assertEqual(should_tx, self._tx(self._lat_ctl_msg(True, sign * path_offset, 0, sign * curvature_can / self.DEG_TO_CAN, 0)))
 
   def test_reset_latch_keeps_the_measured_curvature_check(self):
-    self.safety.set_controls_allowed(True)
     self._reset_curvature_measurement(0, 15.)
+    self.safety.set_controls_allowed(True)
     self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, 0, 0, 0)))
     self._reset_curvature_measurement(self.MAX_CURVATURE_ERROR * 2, 15.)
     self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0, 0, 0)))  # not towards the measured curvature
@@ -488,10 +487,10 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
 
   def test_angle_mode_shadow_curvature_limits(self):
     """Same error band as the curvature, only above the min speed. The report is 1e-6 1/m, 20 of it are one CAN unit"""
-    self.safety.set_controls_allowed(True)
     for speed, enforced in ((self.CURVATURE_ERROR_MIN_SPEED - 1, False), (self.CURVATURE_ERROR_MIN_SPEED + 1, True)):
       for meas_can in (-200, 0, 200):
         self._reset_curvature_measurement(meas_can / self.DEG_TO_CAN, speed)
+        self.safety.set_controls_allowed(True)
         for sign in (-1, 1):
           for error_can in (101, 102):
             self._tx(self._lka_angle_msg(True, shadow_curvature=(meas_can + sign * error_can) / self.DEG_TO_CAN))
@@ -518,8 +517,8 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
 
   def test_rt_limits(self):
     # send rate is limited over a rolling 250ms window split into two half-interval buckets
-    self.safety.set_controls_allowed(True)
     self._reset_curvature_measurement(0, 0)
+    self.safety.set_controls_allowed(True)
     max_rt_msgs = int(self.LATERAL_FREQUENCY * common.RT_INTERVAL / 1e6 * 1.2 + 1)
     half = common.RT_INTERVAL // 2
 
@@ -986,9 +985,9 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
     merely sending curvature=0. 0.35 rad is inside the wide DBC range but outside the tight
     curvature-mode +-0.25 rad cap that applies whenever the corroboration is absent."""
     self._drain_reset_latch()
-    self.safety.set_controls_allowed(True)
     speed = 5.
     self._reset_curvature_measurement(0, speed)
+    self.safety.set_controls_allowed(True)
 
     self._tx(self._lka_angle_msg(False))  # ensure the static starts disarmed
     self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0.35, 0, 0)))
@@ -1087,6 +1086,10 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
         self.assertEqual(new == low, self._tx(self._lat_ctl_msg(True, 0, self.PATH_ANGLE_UNIT, 0, 0)))
         self._tx(self._lka_angle_msg(False))
 
+        # curvature: outside the error band it must go towards the measured one
+        set_newest_speed(0.01, old, new)
+        self.assertEqual(new == low, self._tx(self._lat_ctl_msg(True, 0, self.PATH_ANGLE_UNIT, 1 / self.DEG_TO_CAN, 0)))
+
         # curvature: the table is skipped on the way back to the error band
         set_newest_speed(0.01, old, new)
         step = self._get_max_curvature_delta_can(low)
@@ -1105,10 +1108,9 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
 
   def test_angle_mode_frame_with_curvature_gets_no_angle_mode_limits(self):
     """Only the curvature is checked in such a frame, not the shadow curvature, so the path angle may be no more than a trim"""
+    self._reset_curvature_measurement(0, 5.)
     self.safety.set_controls_allowed(True)
     for path_angle, step, should_tx in ((0.35, 0., False), (0.2, 0., True), (0.2, 0.01, False)):
-      self._drain_reset_latch()
-      self._reset_curvature_measurement(0, 5.)
       self._tx(self._lka_angle_msg(True))
       self._ramp_path(path_angle)
       msg = self._lat_ctl_msg(True, 0, path_angle + step, 1 / self.DEG_TO_CAN, 0)
@@ -1130,17 +1132,17 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
         self.assertEqual(should_tx, self._tx(self._lat_ctl_msg(True, 0, factor * step, 0, 0)), (speed, factor))
 
   def test_angle_mode_keeps_the_path_offset_range(self):
-    self.safety.set_controls_allowed(True)
     self._reset_curvature_measurement(0, 5.)
+    self.safety.set_controls_allowed(True)
     self._tx(self._lka_angle_msg(True))
-    for path_offset, should_tx in ((1., True), (1.01, False)):
-      self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, 0, 0, 0)))  # arms the latch: only the value range counts
-      self.assertEqual(should_tx, self._tx(self._lat_ctl_msg(True, path_offset, 0, 0, 0)))
+    self._ramp_path(0.1, 1.)
+    self.assertFalse(self._tx(self._lat_ctl_msg(True, 1.01, 0.1, 0, 0)))
+    self.assertTrue(self._tx(self._lat_ctl_msg(True, 1., 0.1, 0, 0)))
 
   def test_refused_lka_frame_declares_nothing(self):
     self._drain_reset_latch()
-    self.safety.set_controls_allowed(True)
     self._reset_curvature_measurement(0, 5.)
+    self.safety.set_controls_allowed(True)
     msg = self._lka_angle_msg(True)
     msg[0].data[0] |= 1 << 5  # an action
     self.assertFalse(self._tx(msg))
@@ -1156,9 +1158,9 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
     reset-frame classification (which has its own, separately-tested latch amnesty), isolating the
     curvature ROC/deviation check specifically."""
     self._drain_reset_latch()
-    self.safety.set_controls_allowed(True)
     speed = 25.
     self._reset_curvature_measurement(self.MAX_CURVATURE, speed)
+    self.safety.set_controls_allowed(True)
     self._set_prev_desired_angle(self.MAX_CURVATURE)  # prime desired_angle_last at full lock
     self._tx(self._lka_angle_msg(False))  # ensure curvature mode (angle NOT corroborated)
 
@@ -1176,9 +1178,9 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
     path_angle beyond the tight cap -- but still representable on the wire (the raw 11-bit field
     spans the full angle-mode DBC range) -- would pass."""
     self._drain_reset_latch()
-    self.safety.set_controls_allowed(True)
     speed = 5.
     self._reset_curvature_measurement(0, speed)
+    self.safety.set_controls_allowed(True)
     self._tx(self._lka_angle_msg(False))  # curvature mode: angle NOT corroborated, tight cap applies
 
     # a genuine neutral frame arms the latch
@@ -1392,9 +1394,9 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
   def test_path_angle_limits(self):
     """Path angle: per-frame rate-of-change limit + |0.25| rad value limit (BluePilot values)."""
     self._drain_reset_latch()
-    self.safety.set_controls_allowed(True)
     speed = 5.
     self._reset_curvature_measurement(2e-5, speed)
+    self.safety.set_controls_allowed(True)
     curv = 2e-5  # 1 CAN unit — keeps every frame a non-reset frame
     unit = 1 / self.PATH_ANGLE_DEG_TO_CAN
 
@@ -1418,9 +1420,9 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
   def test_path_offset_limits(self):
     """Path offset: per-frame rate-of-change limit + |1.0| m value limit (BluePilot values)."""
     self._drain_reset_latch()
-    self.safety.set_controls_allowed(True)
     speed = 5.
     self._reset_curvature_measurement(2e-5, speed)
+    self.safety.set_controls_allowed(True)
     curv = 2e-5
     unit = 1 / self.PATH_OFFSET_DEG_TO_CAN
 
@@ -1436,30 +1438,199 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
 
     self.assertFalse(self._tx(self._lat_ctl_msg(False, delta * unit, 0, curv, 0)))
 
-  def test_refused_path_frames_buy_no_step(self):
-    """A refused frame never reaches the PSCM. It moves the reference at most as far as an accepted frame could, or to 0"""
-    curv = 1 / self.DEG_TO_CAN  # no neutral frame
+  def _start(self, speed, angle_mode=False, curvature=0.):
+    """Engaged, a neutral frame of mode 0 is the last accepted one, no reset latch"""
+    self.setUp()
+    self._reset_curvature_measurement(curvature, speed)
+    self.now = getattr(self, "now", 0) + 1_000_000
+    self.safety.set_timer(self.now)
+    self.assertTrue(self._tx(self._lat_ctl_msg(False, 0, 0, 0, 0, increment_timer=False)))
     self.safety.set_controls_allowed(True)
-    self._reset_curvature_measurement(curv, 5.)
-    angle_delta = int(np.interp(4., self.PATH_ANGLE_RATE_BP, self.PATH_ANGLE_RATE) * self.PATH_ANGLE_DEG_TO_CAN + 1)
-    offset_delta = int(np.interp(4., self.PATH_OFFSET_RATE_BP, self.PATH_OFFSET_RATE) * self.PATH_OFFSET_DEG_TO_CAN + 1)
-    for name, delta, to_can in (("angle", angle_delta, self.PATH_ANGLE_DEG_TO_CAN), ("offset", offset_delta, self.PATH_OFFSET_DEG_TO_CAN)):
-      def send(value_can, name=name, to_can=to_can):
-        self.safety.set_timer_step(50000)
-        value = value_can / to_can
-        return self._tx(self._lat_ctl_msg(True, value if name == "offset" else 0, value if name == "angle" else 0, curv, 0))
+    self._tx(self._lka_angle_msg(angle_mode, shadow_curvature=curvature))
+
+  def _send_can(self, path_angle=0, path_offset=0, curvature=0, after_us=50_000):
+    """CAN units. after_us: time since the last steering frame"""
+    self.now += after_us
+    self.safety.set_timer(self.now)
+    return self._tx(self._lat_ctl_msg(True, path_offset / self.PATH_OFFSET_DEG_TO_CAN, path_angle / self.PATH_ANGLE_DEG_TO_CAN,
+                                      curvature / self.DEG_TO_CAN, 0, increment_timer=False))
+
+  def _path_deltas(self, speed, angle_mode=False):
+    table = (self.PATH_ANGLE_MODE_RATE_BP, self.PATH_ANGLE_MODE_RATE) if angle_mode else (self.PATH_ANGLE_RATE_BP, self.PATH_ANGLE_RATE)
+    return (int(np.interp(speed - 1, *table) * self.PATH_ANGLE_DEG_TO_CAN + 1),
+            int(np.interp(speed - 1, self.PATH_OFFSET_RATE_BP, self.PATH_OFFSET_RATE) * self.PATH_OFFSET_DEG_TO_CAN + 1))
+
+  def test_path_rate_is_one_step_per_frame_period_since_the_last_accepted_frame(self):
+    """Refused frames move nothing. The time since the last accepted frame allows a ramp to go on, up to 3 steps"""
+    for angle_mode in (False, True):
+      fixed = {"path_angle": 1, "curvature": 0 if angle_mode else 1}
+      for signal, delta in zip(("path_angle", "path_offset"), self._path_deltas(5., angle_mode), strict=True):
+        for sign in (-1, 1):
+          for elapsed_us, steps in ((0, 1), (50_000, 1), (89_999, 1), (90_000, 2), (139_999, 2), (140_000, 3), (200_000, 3), (3_000_000, 3)):
+            for refused in (0, 2):  # frames on the way there
+              with self.subTest(angle_mode=angle_mode, signal=signal, sign=sign, elapsed_us=elapsed_us, refused=refused):
+                self._start(5., angle_mode)
+                for _ in range(refused):
+                  self.assertFalse(self._send_can(**{**fixed, signal: sign * 9 * delta}, after_us=elapsed_us // refused))
+                self.assertFalse(self._send_can(**{**fixed, signal: sign * (steps * delta + 1)}, after_us=0 if refused else elapsed_us))
+                self.assertTrue(self._send_can(**{**fixed, signal: sign * steps * delta}, after_us=elapsed_us % 2 if refused else 0))
+                self.assertFalse(self._send_can(**{**fixed, signal: sign * ((steps + 1) * delta + 1)}, after_us=0))
+                self.assertTrue(self._send_can(**{**fixed, signal: sign * (steps + 1) * delta}, after_us=0))
+
+  def test_refused_path_frames_while_disengaged_move_no_reference(self):
+    """Neon N1: 50 refused frames without authority, then the first one with it"""
+    for angle_mode in (False, True):
+      self._start(25., angle_mode)
+      self.safety.set_controls_allowed(False)
+      self._tx(self._lka_angle_msg(angle_mode))
+      for _ in range(50):
+        self.assertFalse(self._send_can(path_angle=1000, path_offset=100))
+      self.safety.set_controls_allowed(True)
+      self._tx(self._lka_angle_msg(angle_mode))
+      self.assertFalse(self._send_can(path_angle=1000, path_offset=100))
+      self.assertFalse(self._send_can(path_angle=3 * self._path_deltas(25., angle_mode)[0] + 1))
+      self.assertFalse(self._send_can(path_angle=1, path_offset=100))
+
+  def test_a_lost_authority_ends_the_reference(self):
+    """What the PSCM has counts for a late brake, which takes the authority for some ms, and not for an engagement later on"""
+    angle_delta, offset_delta = self._path_deltas(5.)
+    for gap_us, kept in ((10_000, True), (249_999, True), (250_000, False), (2_000_000, False)):
+      with self.subTest(gap_us=gap_us):
+        self._start(5.)
+        for i in range(1, 6):
+          self.assertTrue(self._send_can(path_angle=i * angle_delta, path_offset=i * offset_delta, curvature=10 * i))
+        self.safety.set_controls_allowed(False)
+        self.assertFalse(self._send_can(path_angle=5 * angle_delta, path_offset=5 * offset_delta, curvature=1, after_us=gap_us))
+        self.assertEqual(self.safety.get_desired_curvature_last(), 0)
+        self.safety.set_controls_allowed(True)
+        self.assertEqual(kept, self._send_can(path_angle=5 * angle_delta, path_offset=5 * offset_delta, curvature=1, after_us=0))
+        if not kept:
+          self.assertFalse(self._send_can(path_angle=3 * angle_delta, path_offset=5 * offset_delta, curvature=1, after_us=0))
+          self.assertFalse(self._send_can(path_angle=5 * angle_delta, path_offset=3 * offset_delta, curvature=1, after_us=0))
+          self.assertTrue(self._send_can(path_angle=3 * angle_delta, path_offset=3 * offset_delta, curvature=1, after_us=0))
+
+    # also with a refused frame that does not steer
+    for gap_us, last in ((249_999, 50), (250_000, 0)):
+      self._start(5.)
+      for i in range(1, 6):
+        self.assertTrue(self._send_can(path_angle=1, curvature=10 * i))
+      self.safety.set_controls_allowed(False)
+      self.safety.set_timer(self.now + gap_us)
+      self.assertFalse(self._tx(self._lat_ctl_msg(False, 0, self.PATH_ANGLE_UNIT, 0, 0, increment_timer=False)))
+      self.assertEqual(self.safety.get_desired_curvature_last(), last)
+
+  def test_late_brake_in_a_curve_keeps_the_steering(self):
+    """The panda takes the lateral authority when cruise drops, and gives it back some ms later with the brake. A steering frame in that
+    gap is refused, the next ones must pass, also when openpilot is in the middle of its fastest ramp"""
+    for speed, steps in ((8., 4), (15., 6), (25., 12)):
+      for ramping in (False, True):
+        self.setUp()
+        self._mads_apply(True)
+        self._reset_curvature_measurement(0, speed)
+        self._mads_engage()
+        self.now = getattr(self, "now", 0) + 1_000_000
+        self.safety.set_timer(self.now)
+        delta = self._path_deltas(speed, True)[0]
+        self._tx(self._lka_angle_msg(True))
+        self.assertTrue(self._tx(self._lat_ctl_msg(False, 0, 0, 0, 0, increment_timer=False)))
+        for i in range(1, steps + 1):
+          self.assertTrue(self._send_can(path_angle=i * delta))
+        self._mads_disengage_no_brake()
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self.assertFalse(self._send_can(path_angle=(steps + ramping) * delta))
+        self._mads_brake(True)
+        self.assertTrue(self.safety.get_controls_allowed_lateral())
+        for i in range(2, 5):
+          self._tx(self._lka_angle_msg(True))
+          self.assertTrue(self._send_can(path_angle=(steps + ramping * i) * delta), (speed, ramping, i))
+
+  def test_refused_burst_buys_no_step(self):
+    """Neon N1: 7 refused frames 1 ms apart, 50 of them and then one after the message rate check ends, full lock at 10 m/s"""
+    self._start(25., True)
+    delta = self._path_deltas(25., True)[0]
+    self.assertTrue(self._send_can(path_angle=1))
+    for _ in range(8):
+      self.assertFalse(self._send_can(path_angle=208, after_us=1000))
+    self.assertFalse(self._send_can(path_angle=1 + delta + 1, after_us=1000))
+
+    self._start(25., True)
+    self.assertTrue(self._send_can(path_angle=1))
+    for _ in range(50):
+      self.assertFalse(self._send_can(path_angle=1000, after_us=100))
+    for after_us in (120_000, 125_000, 1000, 125_000, 125_000):
+      self.assertFalse(self._send_can(path_angle=1000, after_us=after_us))
+    self.assertFalse(self._send_can(path_angle=1 + 3 * delta + 1))
+    self.assertTrue(self._send_can(path_angle=1 + 3 * delta))
+
+    self._start(10., True)
+    for _ in range(9):
+      self.assertFalse(self._send_can(path_angle=1000))
+
+  def test_the_angle_mode_rate_is_for_angle_mode_frames_only(self):
+    """Neon N1 and Carbon C2: refused angle mode frames buy no path angle for a frame with a curvature, which has the narrow limits"""
+    for frames, refused, value in ((6, 500, 500), (1, 88, 92)):
+      self._start(15.)
+      for _ in range(frames):
+        self.assertFalse(self._send_can(path_angle=refused))
+      self._tx(self._lka_angle_msg(True))
+      self.assertFalse(self._send_can(path_angle=value, curvature=1))
+      self.assertFalse(self._send_can(path_angle=3 * self._path_deltas(15.)[0] + 1, curvature=1))
+      self.assertTrue(self._send_can(path_angle=3 * self._path_deltas(15.)[0], curvature=1))
+
+  def test_refused_frame_does_not_move_the_curvature_reference(self):
+    """Neon N3 and Carbon C3: curvatures that pass in frames that are refused for another signal"""
+    for speed, meas, ramp, refused in ((9.9, 0, range(100, 800, 100), {"path_offset": 101}),
+                                       (20., 200, range(25, 200, 25), {"path_offset": 500}),
+                                       (9.9, 0, range(100, 800, 100), {"path_angle": 501}),
+                                       (9.9, 0, range(100, 800, 100), {"path_angle": 100})):   # over the rate limit
+      with self.subTest(speed=speed, refused=refused):
+        self._start(speed, curvature=meas / self.DEG_TO_CAN)
+        for curvature in ramp:
+          self.assertFalse(self._send_can(curvature=curvature, **refused))
+          self.assertEqual(self.safety.get_desired_curvature_last(), 0)
+        self.assertFalse(self._send_can(curvature=ramp.stop, path_angle=1))
+
+        # from a value, not only from 0
+        self._start(5.)
+        self.assertTrue(self._send_can(curvature=20, path_angle=1))
+        self.assertFalse(self._send_can(curvature=40, **refused))
+        self.assertEqual(self.safety.get_desired_curvature_last(), 20)
+        # a curvature that is refused itself starts again from 0, this is upstream's rule
+        self.assertFalse(self._send_can(curvature=900, path_angle=1))
+        self.assertEqual(self.safety.get_desired_curvature_last(), 0)
+
+  def test_reset_latch_relaxes_no_path_signal_in_angle_mode(self):
+    """Neon N4: after a neutral frame at 30 m/s nearly full lock in one frame"""
+    for speed in (5., 30.):
+      angle_delta, offset_delta = self._path_deltas(speed, True)
       for sign in (-1, 1):
-        with self.subTest(signal=name, sign=sign):
-          self._drain_reset_latch()
-          self.assertTrue(send(0))
-          for i in range(1, 9):  # passes when a legal ramp would be there, not before
-            self.assertEqual(i == 8, send(sign * 8 * delta), i)
-          # back towards 0 costs one frame, the other side of 0 the ramp from there
-          self.assertFalse(send(-sign * 3 * delta))
-          for i in range(1, 4):
-            self.assertEqual(i == 3, send(-sign * 3 * delta), i)
-          self.assertFalse(send(0))
-          self.assertTrue(send(0))
+        self._start(speed, True)
+        for value in ({"path_angle": 1000}, {"path_offset": 100}, {"path_angle": 1000, "path_offset": 100},
+                      {"path_angle": angle_delta + 1}, {"path_offset": offset_delta + 1}):
+          self.assertTrue(self._send_can(), "a neutral frame arms the latch")
+          self.assertFalse(self._send_can(**{k: sign * v for k, v in value.items()}), value)
+        self.assertTrue(self._send_can())
+        self.assertTrue(self._send_can(path_angle=sign * angle_delta, path_offset=sign * offset_delta))
+        # a neutral frame is no jump back, either
+        for i in range(2, 9):
+          self.assertTrue(self._send_can(path_angle=sign * i * angle_delta, path_offset=sign * offset_delta))
+        self.assertFalse(self._send_can())
+      # the curvature mode still has it
+      self._start(speed)
+      self.assertTrue(self._send_can())
+      self.assertTrue(self._send_can(path_angle=500, path_offset=100))
+
+  def test_each_of_the_two_speeds_ends_the_controls(self):
+    """Neon N2 and Carbon C1: in angle mode the limits follow the speed of 0x415, so a wrong one must not wait for the other message"""
+    for angle_mode in (False, True):
+      for wrong in (0., 5.):
+        for msg in (self._speed_msg, self._speed_msg_2):
+          self._start(25., angle_mode)
+          self.safety.set_controls_allowed_lateral(True)
+          self._rx(msg(25. + (wrong / 5.)))   # a small difference is normal
+          self.assertTrue(self.safety.get_controls_allowed() and self.safety.get_controls_allowed_lateral())
+          self._rx(msg(wrong))
+          self.assertFalse(self.safety.get_controls_allowed() or self.safety.get_controls_allowed_lateral())
 
 
 class TestFordCANFDStockSafety(TestFordSafetyBase):

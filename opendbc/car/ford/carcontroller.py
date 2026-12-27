@@ -204,6 +204,8 @@ class CarController(CarControllerBase):
     self._motor_first_state = "OFF"   # the last logged state of the rule; first line after 10 s, when all messages had time to come
     self._motor_first_state_frame = 0
     self._motor_first_tele: dict = {}
+    self._nonfinite_logged: set[str] = set()
+    self._lat_neutral_frame = False   # our lateral path failed: the stock path starts with one mode 0 frame
     self._truck_bars_last = None     # the camera's (gap, bars) of the last frame
     self._gap_published = None       # the last gap setting given to FordLatStatus
 
@@ -383,6 +385,15 @@ class CarController(CarControllerBase):
     n = self._log_every_n[key] = self._log_every_n.get(key, 0) + 1
     if n == 1 or n % 1000 == 0:
       carlog.exception(f"{what} ({n} failures)")
+
+  def _finite(self, name: str, value: float) -> float:
+    """A NaN or inf ends card in the CAN packer. 0 = no accel, no curvature. Logged once per drive."""
+    if math.isfinite(value):
+      return value
+    if name not in self._nonfinite_logged:
+      self._nonfinite_logged.add(name)
+      carlog.error(f"the requested {name} is not finite ({value}), 0 is used")
+    return 0.
 
   def _note_cc_held(self, what: str) -> None:
     """setgate2pnw (Rule 2): an automatic press held back by the driver's own button is logged, rate-limited."""
@@ -642,6 +653,7 @@ class CarController(CarControllerBase):
         self._latext_angle.update_sm()
     except Exception:
       carlog.exception("fordsafety2pnw: update_sm failed, falling back to stock lateral for this drive")
+      self._lat_neutral_frame = True
       self._latext = self._latext_angle = None
       self._angle_mode_engaged = False
       self._shadow_curvature = 0.0
@@ -826,6 +838,7 @@ class CarController(CarControllerBase):
       except Exception:
         carlog.exception("LateralCurvExt failed — falling back to stock lateral for this drive")
         self._latext = None
+        self._lat_neutral_frame = True
         lat = None
       if lat is None:
         pass  # one 20Hz frame without a lat msg; stock path resumes next STEER_STEP
@@ -833,7 +846,8 @@ class CarController(CarControllerBase):
         self.apply_curvature_last = lat.apply_curvature
         # Not steering while the driver turns the wheel, as in angle mode. An active request with curvature 0 is what the panda
         # refuses then, when the truck turns at speed, and without frames for 1 s the PSCM faults.
-        lat_active = CC.latActive and not self._latext.human_turn
+        # The reset at a standstill sends 0 at once, also from a curve. The panda takes that jump in mode 1 only with full engagement
+        lat_active = CC.latActive and not (self._latext.human_turn or (self._latext.reset_steering_last and not CC.enabled))
 
         if self.CP.flags & FordFlags.CANFD:
           mode = 1 if lat_active else 0
@@ -859,6 +873,7 @@ class CarController(CarControllerBase):
       except Exception:
         carlog.exception("LateralAngleExt failed — falling back to stock lateral for this drive")
         self._latext_angle = None
+        self._lat_neutral_frame = True
         lat = None
         # The wire is curvature again from here on -- the LKA corroboration bit and shadow must
         # drop with it, or ford.h would keep judging the stock curvature frames under angle-mode
@@ -936,6 +951,8 @@ class CarController(CarControllerBase):
       if self._htreset is not None and self._htreset.tick(CS.out.steeringPressed, CS.out.steeringAngleDeg):
         desired_curvature = 0.0
 
+      desired_curvature = self._finite("curvature", desired_curvature)  # anti_overshoot below would keep a NaN
+
       # Bronco and some other cars consistently overshoot curv requests
       # Apply some deadzone + smoothing convergence to avoid oscillations
       if self.CP.carFingerprint in (CAR.FORD_BRONCO_SPORT_MK1, CAR.FORD_F_150_MK14):
@@ -947,8 +964,11 @@ class CarController(CarControllerBase):
       # apply rate limits, curvature error limit, and clip to signal range
       current_curvature = -CS.out.yawRate / max(CS.out.vEgoRaw, 0.1)
 
+      # Our path left the path angle of the curve in the PSCM and in the panda, which refuses a jump to 0 while steering
+      lat_active = CC.latActive and not self._lat_neutral_frame
+      self._lat_neutral_frame = False
       self.apply_curvature_last = apply_ford_curvature_limits(apply_curvature, self.apply_curvature_last, current_curvature,
-                                                              CS.out.vEgoRaw, CC.latActive, self.CP)
+                                                              CS.out.vEgoRaw, lat_active, self.CP)
 
       if self.CP.flags & FordFlags.CANFD:
         # TODO: extended mode
@@ -957,11 +977,11 @@ class CarController(CarControllerBase):
         # steer actuation, the other three signals are necessary. Ford controls vehicles differently than most other makes.
         # A detailed explanation on ford control can be found here:
         # https://www.f150gen14.com/forum/threads/introducing-bluepilot-a-ford-specific-fork-for-comma3x-openpilot.24241/#post-457706
-        mode = 1 if CC.latActive else 0
+        mode = 1 if lat_active else 0
         counter = (self.frame // CarControllerParams.STEER_STEP) % 0x10
         can_sends.append(fordcan.create_lat_ctl2_msg(self.packer, self.CAN, mode, 0., 0., -self.apply_curvature_last, 0., counter))
       else:
-        can_sends.append(fordcan.create_lat_ctl_msg(self.packer, self.CAN, CC.latActive, 0., 0., -self.apply_curvature_last, 0.))
+        can_sends.append(fordcan.create_lat_ctl_msg(self.packer, self.CAN, lat_active, 0., 0., -self.apply_curvature_last, 0.))
 
     # send lka msg at 33Hz
     # lkafwd2pnw (BluePilot ford-op/opendbc d44919f3, lka_ext.py): with the toggle AllowFordLkaFallback ON
@@ -1013,7 +1033,7 @@ class CarController(CarControllerBase):
     ### longitudinal control ###
     # send acc msg at 50Hz
     if self.CP.openpilotLongitudinalControl and (self.frame % CarControllerParams.ACC_CONTROL_STEP) == 0:
-      accel = actuators.accel
+      accel = self._finite("accel", actuators.accel)
       gas = accel
 
       if CC.longActive:
@@ -1065,6 +1085,7 @@ class CarController(CarControllerBase):
         except Exception:
           carlog.exception("brakelamp2pnw: the rule failed, the stock brake rule applies for this drive")
           self._motor_first_capable = self._motor_first = False
+          self._motor_first_tele = {}
           self.brake_request = stock_brake_request
       can_sends.append(fordcan.create_acc_msg(self.packer, self.CAN, CC.longActive, st_gas, accel, stopping, self.brake_request, v_ego_kph=V_CRUISE_MAX))
 

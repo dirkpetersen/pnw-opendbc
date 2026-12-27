@@ -366,6 +366,10 @@ class LateralCurvExt:
         # large desired_curvature_rate on the bus when κ/path_angle are zero (panda curvature_rate_cmd_checks).
         self.curvature_rate_deque.clear()
 
+      # the limits below would keep a NaN. Raise, the caller falls back to the stock path
+      if not math.isfinite(requested_curvature):
+        raise ValueError(f"not finite: {requested_curvature=} {desired_curvature=} {predicted_curvature=}")
+
       # Apply curvature limits (extended version returning max_curvature)
       apply_curvature, max_curvature = apply_ford_curvature_limits_ext(
         requested_curvature, apply_curvature_last, current_curvature,

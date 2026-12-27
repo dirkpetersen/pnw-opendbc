@@ -281,6 +281,21 @@ class MadsLateralOnBrakeTestBase(abc.ABC):
   #
   # THE CLAIM THESE TESTS HOLD DOWN: the watchdog can only ever REVOKE lateral, never grant it.
 
+  def test_mads_heartbeat_watchdog_ends_a_waiting_request(self):
+    """Carbon C4: engaged at a standstill with the brake held, openpilot goes away, then the driver releases the brake"""
+    for ticks, granted in ((2, True), (3, False), (10, False)):
+      self._mads_apply(True, MadsSteeringModeOnBrake.PAUSE)
+      self._rx(self._vehicle_moving_msg(0))
+      self._mads_brake(True)
+      self.safety.set_controls_allowed(True)
+      self._mads_brake(True)
+      self.assertFalse(self.safety.get_controls_allowed_lateral())
+      self.safety.safety_heartbeat(True, False)
+      for _ in range(ticks):
+        self.safety.safety_heartbeat_check()
+      self._mads_brake(False)
+      self.assertEqual(granted, self.safety.get_controls_allowed_lateral(), ticks)
+
   def test_mads_heartbeat_watchdog_revokes_after_three_ticks(self):
     """THE scenario the watchdog exists for: the driver braked, openpilot disengaged, MADS is
     holding lateral ALONE -- and then openpilot stops asking for it (selfdrived restarted,

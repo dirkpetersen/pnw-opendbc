@@ -48,6 +48,7 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
     safety.brake_pressed = brake_status != 1U;
     // 1 is released, 2 is applied. The others are no pedal state: not a brake that lateral may survive (pnw/mads.h)
     if ((brake_status != 1U) && (brake_status != 2U)) {
+      exit_controls();  // also at a standstill with the brake held, where a brake press changes nothing
       mads_exit_controls(MADS_DISENGAGE_REASON_LAG);
     }
   }

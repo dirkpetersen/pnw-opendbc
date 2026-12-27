@@ -419,6 +419,19 @@ class TestTeslaHW3Safety(TeslaLegacyLateralBase, MadsLateralOnBrakeTestBase):
     self.packer = CANPackerSafetyMulti("tesla_raven_party", "tesla_can")
     self.packer_chassis = self.packer
 
+  def test_unknown_brake_status_ends_the_controls_with_the_brake_held(self):
+    """Neon N5: a held brake at a standstill gives no new brake press, the controls stayed"""
+    for status, allowed in ((2, True), (0, False), (3, False)):
+      for mads in (False, True):
+        self._mads_apply(mads)
+        self._rx(self._vehicle_moving_msg(0))
+        self._rx(self._brake_status_msg(2))
+        self.safety.set_controls_allowed(True)
+        self._rx(self._brake_status_msg(2))
+        self._rx(self._brake_status_msg(status))
+        self.assertEqual(allowed, self.safety.get_controls_allowed(), (status, mads))
+        self.assertEqual(allowed and mads, self.safety.get_controls_allowed_lateral(), (status, mads))
+
   def test_cruise_states(self):
     for state in range(8):
       with self.subTest(state=state):
