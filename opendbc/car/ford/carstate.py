@@ -29,6 +29,10 @@ SIGN_STALE_S = 2.0
 SignStatus = structs.CarState.CruiseState.SpeedLimitSignStatus
 # fordgap2pnw: the camera sends ACCDATA_3 at 5 to 10 Hz; an older gap setting is not a current one
 GAP_MAX_AGE_NS = 2_000_000_000
+# autostart2pnw: Steer_Assist_Data comes at 20 Hz; over 95 m are the no-data codes (102.2 up) and false objects
+LEAD_OBJECT_MAX_AGE_NS = 300_000_000
+LEAD_OBJECT_MAX_DIST = 95.
+LEAD_OBJECT_LOST_NS = 5_000_000_000
 GAP_LOG_S = 10.0   # at most one log line per this time, and the wait before "never received" is logged
 
 
@@ -61,6 +65,11 @@ class CarState(CarStateBase):
     self._gap_log_nanos: int | None = None   # last fault line
     self._gap_bad_nanos = 0                  # last time without a valid value
     self._gap_why_logged = ""
+    # autostart2pnw: m, Ford's own lead object, NaN = none. card publishes it
+    self.lead_object_dist = float("nan")
+    self._lead_object_wanted = PnwVehicle(CP).auto_start
+    self._lead_object_ok_ns = 0
+    self._lead_object_lost = False
     self.lc_button = 0
     # onebutton2pnw: the ACC master ON/OFF button on the wheel. Surfaced as a mainCruise button
     # event because openpilot cannot infer the press from CcStat_D_Actl alone -- see the rising-edge
@@ -341,6 +350,8 @@ class CarState(CarStateBase):
     self.acc_tja_status_stock_values = cp_cam.vl["ACCDATA_3"]
     # fordgap2pnw: carcontroller.py publishes it. Not in carState, and it never makes carState invalid.
     self.gap_setting = self._read_gap_setting(cp_cam)
+    if self._lead_object_wanted:
+      self.lead_object_dist = self._read_lead_object(cp_cam)
     self.lkas_status_stock_values = cp_cam.vl["IPMA_Data"]
     # lanechgui2pnw: indexed only after the `in` check, which never registers (see _publish_car_gps)
     self.lane_change_disp_stock = None
@@ -379,6 +390,22 @@ class CarState(CarStateBase):
     if self._batt is not None:
       self._batt.update(cp)
     return ret
+
+  def _read_lead_object(self, cp_cam) -> float:
+    """autostart2pnw: m, or NaN: no object, or no message (logged when it is missing for LEAD_OBJECT_LOST_NS)."""
+    if self.LEAD_OBJECT_MSG not in cp_cam.vl:
+      return float("nan")   # the DBC probe failed and said so
+    now = cp_cam._last_update_nanos
+    ok = self._age_ok(cp_cam, self.LEAD_OBJECT_MSG, "CmbbObjDistLong_L_Actl", LEAD_OBJECT_MAX_AGE_NS)
+    if ok or self._lead_object_ok_ns == 0:
+      self._lead_object_ok_ns = now
+    lost = now - self._lead_object_ok_ns >= LEAD_OBJECT_LOST_NS
+    if lost != self._lead_object_lost:
+      self._lead_object_lost = lost
+      carlog.warning(f"autostart2pnw: Ford's lead object (0x3D7) is {'missing, no start by it' if lost else 'there again'}")
+    vl = cp_cam.vl[self.LEAD_OBJECT_MSG]
+    d = vl["CmbbObjDistLong_L_Actl"]
+    return float(d) if ok and vl["CmbbObjConfdnc_D_Stat"] != 0 and 0. < d < LEAD_OBJECT_MAX_DIST else float("nan")
 
   def _read_gap_setting(self, cp_cam) -> int | None:
     """fordgap2pnw: 1 to 4, or None with the reason in the log (each new reason, at most one line per GAP_LOG_S).
@@ -743,6 +770,7 @@ class CarState(CarStateBase):
   # (measured on src 2, relayed as src 128) and the same nan registration: a car without it must stay driveable.
   # lanechgui2pnw: LaneChange_Disp, the cluster's lane-change display (1 Hz).
   UNIT_CAM_MSGS = ("IPMA_Data2", "Traffic_RecognitnData", "LaneChange_Disp")
+  LEAD_OBJECT_MSG = "Steer_Assist_Data"   # autostart2pnw: camera bus, nan frequency for the same reason as GPS_MSGS
   # clusterspeed2pnw: the cluster's speed calibration (0x434, src 0: 594 frames a segment in two Lightning rlogs).
   # nan frequency for the same reason as GPS_MSGS: a display value must not make the car undriveable.
   CLUSTER_PT_MSGS = ("Cluster_Info_3_FD1",)
@@ -769,6 +797,8 @@ class CarState(CarStateBase):
       if CP.flags & FordFlags.CANFD:
         cam_msgs = [(m, float("nan")) for m in CarState.UNIT_CAM_MSGS if m in known]
         pt_msgs += [(m, float("nan")) for m in CarState.CLUSTER_PT_MSGS if m in known]
+      if PnwVehicle(CP).auto_start and CarState.LEAD_OBJECT_MSG in known:
+        cam_msgs.append((CarState.LEAD_OBJECT_MSG, float("nan")))
     except Exception:
       # Rule 2 (Carbon 2026-12-21): GPS, Pro Power, energy, cluster and traffic-sign messages go dark for this drive
       carlog.exception("get_can_parsers: DBC probe failed: GPS, Pro Power, energy, motor limit, cluster speed and traffic-sign "

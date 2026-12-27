@@ -92,6 +92,9 @@ class PnwVehicle:
     # are measured on this truck only. Mirrors selfdrive/controls/lib/pnw_vehicle.py.
     self.motor_first_braking: bool = fp == "FORD_F_150_LIGHTNING_MK1" and self.op_long
 
+    # autostart2pnw: carstate reads Ford's own lead object (0x3D7), so that the planner can start from a stop. Mirrors selfdrive/controls/lib/pnw_vehicle.py.
+    self.auto_start: bool = fp == "FORD_F_150_LIGHTNING_MK1" and self.op_long
+
     # human-turn reset (fordlat_pnw.HumanTurnHold): flush commanded curvature during a sustained
     # manual turn so release ramps from ~0 (kills the post-override other-lane lurch)
     self.ht_reset: bool = fp == "FORD_F_150_LIGHTNING_MK1"
