@@ -12,8 +12,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from opendbc.can import CANPacker
-from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, gen_empty_fingerprint
+from opendbc.can import CANPacker, CANParser
+from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.ford import carcontroller as cc_mod
@@ -457,9 +457,11 @@ def test_after_bad_battery_data_ten_seconds_of_good_data(bad):
   assert not any(limit for _, limit in run(1, 20, (58., 14.5)))
   assert all(limit == (want if bad or i > 69 else "") for i, limit in run(20, 80, bad))   # invalid counts at once, silence after 5 s
   assert all(limit == (want if i < 179 else "") for i, limit in run(80, 200, (58., 14.5)))
+  assert not any(limit for _, limit in run(200, 220, None)) and not any(limit for _, limit in run(220, 230, (58., 14.5)))   # 2 s: no new fault
+  assert all(limit == (OLD if i > 279 else "") for i, limit in run(230, 300, None))
   for k in range(20):   # comes and goes: no change to and fro
-    assert all(limit == INVALID for _, limit in run(200 + 10 * k, 205 + 10 * k, (58., 461.)))
-    assert all(limit == INVALID for _, limit in run(205 + 10 * k, 210 + 10 * k, (58., 14.5)))
+    assert all(limit == INVALID for _, limit in run(300 + 10 * k, 305 + 10 * k, (58., 461.)))
+    assert all(limit == INVALID for _, limit in run(305 + 10 * k, 310 + 10 * k, (58., 14.5)))
 
 
 @pytest.mark.parametrize("gap,ends", [(50, False), (12, False), (10, True)])   # x 0.1 s
@@ -473,6 +475,32 @@ def test_silence_is_not_good_battery_data(gap, ends):
     limits.append(ci.CS.batt_limit)
   assert limits[60] == OLD and all(limit == OLD for limit in limits[60:190])
   assert ("" in limits[60:]) is ends and (not ends or limits[-1] == "")
+
+
+def test_the_reason_when_the_battery_message_stops_after_an_invalid_value():
+  ci = car()
+  ci.update([(100_000_000, [battery(58., 461.)])])
+  for i in range(2, 200):
+    ci.update([(i * 100_000_000, [battery(58., 14.5)] if i <= 50 else [])])   # not long enough good
+    assert ci.CS.batt_limit == (INVALID if i <= 100 else OLD), i
+
+
+def test_a_parser_without_the_battery_message():
+  """the probe of the DBC failed in get_can_parsers: no exception in card, and no late registration"""
+  cp = CANParser("ford_lincoln_base_pt", [("DesiredTorqBrk", 50)], 0)
+  assert car().CS._read_batt_limit(cp) == NEVER and "Battery_Traction_4_FD1" not in cp.vl
+
+
+def test_openpilot_off_switches_the_rule_at_once(make):
+  """request 0, so nothing else in the switch gate is true"""
+  truck = make()
+  cc = truck.ci.CC
+  off = structs.CarControl(orientationNED=[0., 0., 0.]).as_reader()
+  for limit in (HIGH, "", HIGH):
+    truck.ci.CS.batt_limit = limit
+    for _ in range(2):
+      truck.ci.apply(off, 0)
+    assert cc._motor_first is (limit == "")
 
 
 def test_a_late_first_battery_message_counts_at_once():
@@ -614,6 +642,11 @@ def test_toggle_read(monkeypatch, make, tmp_path):
     params.put_bool(cc_mod.MOTOR_FIRST_KEY, False)
     truck.run(0.5, [20.] * 102)
     assert cc._motor_first and cc._motor_first_tele["blWhy"] == ""   # readable again
+    params.put_bool(cc_mod.MOTOR_FIRST_KEY, True)
+    truck.run(0.5, [20.] * 102)
+    assert not cc._motor_first and cc._motor_first_tele["blWhy"] == ""   # an opt-out has no reason, also after an error
+    params.put_bool(cc_mod.MOTOR_FIRST_KEY, False)
+    truck.run(0.5, [20.] * 102)
 
 
 def test_opt_out_is_the_stock_rule_from_the_first_frame(monkeypatch, make, tmp_path):

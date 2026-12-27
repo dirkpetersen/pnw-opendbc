@@ -172,10 +172,12 @@ class CarState(CarStateBase):
       return "battery state not received"
     soc, temp = cp.vl[msg]["BattTracSoc2_Pc_Actl"], cp.vl[msg]["BattTrac_Te_Actl"]
     bad = ""
-    if not self._age_ok(cp, msg, "BattTrac_Te_Actl", self.BATT_GOOD_AGE_NS if self._batt_bad else self.BATT_MAX_AGE_NS):
-      bad = self._batt_bad or "battery state older than 5 s"
+    if not self._age_ok(cp, msg, "BattTrac_Te_Actl", self.BATT_MAX_AGE_NS):
+      bad = "battery state older than 5 s"
     elif soc > 100. or temp > 100.:   # 163.82 = not known, 461 and 461.5 = unknown and fault; a frame of zeros is -50 C
       bad = "battery state invalid"
+    elif self._batt_bad and not self._age_ok(cp, msg, "BattTrac_Te_Actl", self.BATT_GOOD_AGE_NS):
+      bad = self._batt_bad
     if bad:
       self._batt_bad, self._batt_bad_ns = bad, cp._last_update_nanos
     if self._batt_bad:
