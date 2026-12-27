@@ -4,6 +4,8 @@ and fuzzy), and the Tesla Raven's firmware match must not change.
 """
 import pytest
 
+from opendbc.car import fw_versions, gen_empty_fingerprint
+from opendbc.car.car_helpers import interfaces
 from opendbc.car.ford.fingerprints import FW_VERSIONS as FORD_FW
 from opendbc.car.ford.values import CAR as FORD
 from opendbc.car.fw_versions import match_fw_to_car
@@ -47,3 +49,22 @@ def test_raven_fw_match_unchanged():
   live = _live(TESLA_FW[TESLA.TESLA_MODEL_S_HW3], "tesla")
   exact, matches = match_fw_to_car(live, "", allow_fuzzy=False, log=False)
   assert exact and matches == {TESLA.TESLA_MODEL_S_HW3}
+
+
+@pytest.mark.parametrize("camera, dashcam", [
+  ({0x3d8: 8}, False),               # the camera woke late, its steering and ACC messages did not come yet
+  ({0x3d6: 8, 0x186: 8}, False),
+  ({0x3d6: 16, 0x186: 8}, True),     # SecOC: 16 byte messages
+  ({0x3d8: 8, 0x186: 16}, True),
+])
+def test_only_a_real_secoc_truck_is_a_dashcam(camera, dashcam):
+  """fordsecoc2pnw"""
+  fp = gen_empty_fingerprint()
+  fp[2] = camera
+  assert interfaces[LIGHTNING].get_params(LIGHTNING, fp, [], False, False, False).dashcamOnly is dashcam
+
+
+def test_a_platform_without_firmware_versions_matches_no_car(monkeypatch):
+  """An empty entry had nothing to exclude it, so it matched each car and made each match ambiguous (2026-07-10)"""
+  monkeypatch.setitem(fw_versions.FW_VERSIONS, FORD.FORD_BRONCO_SPORT_MK1, {})
+  assert match_fw_to_car(_live(FORD_FW[LIGHTNING], "ford"), "", allow_fuzzy=False, log=False) == (True, {LIGHTNING})

@@ -95,3 +95,13 @@ def test_lightning_is_unavailable():
   CI = CarInterface(CarInterface.get_params("FORD_F_150_LIGHTNING_MK1", gen_empty_fingerprint(), [], False, False, False))
   CI.update([(0, [])])
   assert CI.CS.tesla_autopilot == "unavailable"
+
+
+@pytest.mark.parametrize("left, right", [(0, 0), (1, 0), (0, 2), (2, 1)])
+def test_blind_spot_from_the_same_message(canbus, left, right):
+  """bsm2pnw: 0x399 carries the blind spot warnings of the Raven, 1 and 2 are warning levels"""
+  car = Car()
+  dat = CANPacker("tesla_can").make_can_msg("AutopilotStatus", 0, {"DAS_blindSpotRearLeft": left, "DAS_blindSpotRearRight": right})[1]
+  for i in range(1, 20):
+    cs = car.CI.update([(i * DT, [CanData(0x399, dat, car.CI.can_parsers["chassis"].bus)])])
+  assert (cs.leftBlindspot, cs.rightBlindspot) == (left > 0, right > 0)
