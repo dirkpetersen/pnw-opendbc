@@ -132,14 +132,16 @@ class CarState(CarStateBase):
     ts = cp.ts_nanos[msg][sig]
     return ts != 0 and (cp._last_update_nanos - ts) <= max_age_ns
 
-  def _read_regen_cap(self, cp) -> float:
+  def _read_regen_cap(self, cp, esp_active: bool) -> float:
     """brakelamp2pnw: 0x167, the lowest wheel torque of the motor. While the truck drives it is at times the drive request minus the
     motor braking and at times the motor braking alone, so 0x200 is not used: a sum of both showed 6000 to 8000 Nm that are not there.
     Taken as it is, it can only be too careful, and only while the motor drives hard. More is believed at 1000 Nm/s, less at once.
     Missing, old or invalid (16384 = Faulty) data gives 0, which is the stock brake thresholds. Never makes canValid false:
     ignore_alive, and indexed only after the `in` check (see _publish_car_gps). carcontroller.py logs the reason, toggle ON only."""
     why, cap = "", 0.0
-    if "VehicleOperatingModes" not in cp.vl:
+    if esp_active:   # the brake module can cut the motor braking, 0x167 may not show it
+      why = "ABS or ESC active"
+    elif "VehicleOperatingModes" not in cp.vl:
       why = "motor limit 0x167 not in the parser"
     elif not self._age_ok(cp, "VehicleOperatingModes", "PrplWhlRgenMn_Tq_Actl", self.REGEN_CAP_MAX_AGE_NS):
       why = "motor limit 0x167 missing or older than 0.1 s"
@@ -333,7 +335,7 @@ class CarState(CarStateBase):
     ]
 
     if self._regen_cap_wanted:
-      self.regen_cap = self._read_regen_cap(cp)
+      self.regen_cap = self._read_regen_cap(cp, ret.espActive)
     self._read_pro_power(cp)
     self._publish_car_gps(cp)
     # everdrive2pnw: last, alongside the other two /dev/shm telemetry publishers, and AFTER every

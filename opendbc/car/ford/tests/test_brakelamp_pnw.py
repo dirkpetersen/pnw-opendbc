@@ -130,18 +130,21 @@ def test_the_gas_cut_ends_when_the_truck_needs_drive(make):
   assert m.brake == 1 and m.gas == pytest.approx(-0.03, abs=0.006)
 
 
+@pytest.mark.parametrize("hold", [1, 4])   # ACC frames on each side; 4: the rate limit lets the sent acceleration follow
 @pytest.mark.parametrize("slope", [0., 0.5, 1.])
-@pytest.mark.parametrize("center,dither", [(-0.5, 0.01), (-0.5, 0.082), (-0.425, 0.082), (-0.4, 0.082), (-0.35, 0.082)])
-def test_a_request_with_ripple_does_not_chatter(make, slope, center, dither):
-  """another side in every ACC frame, with the recorded ripple (0.164 from peak to peak) around -0.5 and in the gap up to -0.3, from an
-  acceleration of 1 on (flat: 0.3 with slope is passed in the first 0.2 s)"""
+@pytest.mark.parametrize("center,dither", [(-0.5, 0.01), (-0.5, 0.082), (-0.425, 0.082), (-0.4, 0.082), (-0.35, 0.03), (-0.35, 0.082)])
+def test_a_request_with_ripple_does_not_chatter(make, slope, center, dither, hold):
+  """the recorded ripple (0.164 from peak to peak) around -0.5 and in the gap up to -0.3, from a braking with -0.6 on. The bit stays on; it
+  goes, once and for good, only uphill and only where the ripple passes -0.3"""
+  want = not (slope > 0. and center + dither > -0.3)
+
   def sent(truck):
-    out = truck.run(1., [20.] * 40, pitch_of(slope))[-1:]
+    out = truck.run(-0.6, [20.] * 80, pitch_of(slope))[-1:]
     for i in range(200):
-      out += truck.run(center + (dither if i % 2 else -dither), [20.] * 2, pitch_of(slope))
+      out += truck.run(center + (dither if i // hold % 2 else -dither), [20.] * 2, pitch_of(slope))
     return [m.brake for m in out], [m.gas == -5. for m in out]
   (bit, cut), (_, stock_cut) = sent(make()), sent(make(on=False))
-  assert np.abs(np.diff(bit)).sum() <= 1 and len(set(bit[40:])) == 1   # one switch-on, then steady
+  assert bit[0] == 1 and set(bit[40:]) == {want} and np.abs(np.diff(bit)).sum() == 1 - want
   if slope == 0.:
     assert len(set(cut[40:])) == 1
   if slope == 1.:   # the truck needs drive: only the cut that openpilot always has below -0.5
@@ -254,7 +257,7 @@ def test_unknown_slope_or_speed_gives_the_stock_bit(make, ned, v):
   A speed that is not a number is checked in this step only: in the whole controller accel is then NaN and the message cannot be packed, as
   with the stock rule. The speed is a 16 bit integer in CAN, so it does not happen in the truck."""
   cc = make().ci.CC
-  cs = SimpleNamespace(regen_cap=FULL, regen_cap_why="", out=SimpleNamespace(vEgo=v, espActive=False))
+  cs = SimpleNamespace(regen_cap=FULL, regen_cap_why="", out=SimpleNamespace(vEgo=v))
   for was in (False, True):
     for request, accel in ((0., -0.6), (0.05, -0.4), (-0.05, 0.93), (-0.05, 0.2), (-0.3, -0.3), (-0.45, -0.1), (0.4, 0.4)):
       p = accel + math.sin(ned[1]) * ACCELERATION_DUE_TO_GRAVITY if ned else accel
@@ -268,15 +271,6 @@ def test_unknown_slope_or_speed_gives_the_stock_bit(make, ned, v):
     cc._motor_first_step(control, cs, was, 0.9, p, -5., -5.)
     assert cc.brake_request is True   # below -0.5 always
   assert cc._motor_first_why == ("speed unknown" if math.isnan(v) else "slope unknown")
-
-
-def test_abs_or_esc_gives_the_stock_threshold(make):
-  truck = make()
-  assert truck.run(-0.3, [20.] * 60)[-1].brake == 0
-  truck.ci.CS.out.espActive = True
-  m = truck.run(-0.3, [20.] * 2)[-1]
-  assert m.brake == 1 and truck.ci.CC._motor_first_tele["blT"] == 0. and truck.ci.CC._motor_first_why == "ABS or ESC active"
-  assert truck.run(-0.3, [20.] * 40, pitch_of(1.))[-1].gas == pytest.approx(-0.3, abs=0.006)   # the slope still counts
 
 
 def test_unknown_slope_keeps_the_creep_braking(make):
@@ -357,6 +351,17 @@ def test_a_weaker_motor_counts_at_once():
   assert ci.CS.regen_cap == -3076.
   ci.update([(4_000_000_000, can_frames(-300, 0))])
   assert ci.CS.regen_cap == -300.
+
+
+@pytest.mark.parametrize("sig", ["AbsActv_B_Actl", "StabCtlBrkActv_B_Actl"])
+def test_abs_or_esc_drops_the_motor_braking_at_once_and_it_comes_back_slowly(sig):
+  """from the CAN frames; 0x167 still shows the full motor braking"""
+  ci, packer = car(), CANPacker("ford_lincoln_base_pt")
+  for i in range(1, 800):
+    active = 400 <= i < 420
+    ci.update([(i * 10_000_000, can_frames(-3076, 0) + [CanData(*packer.make_can_msg("DesiredTorqBrk", 0, {sig: active}))])])
+    assert ci.CS.regen_cap == (max(-3076., -10. * i) if i < 400 else 0. if active else max(-3076., -10. * (i - 419))), i
+    assert (ci.CS.regen_cap_why == "ABS or ESC active") is active
 
 
 def test_missing_messages_never_make_the_car_invalid():

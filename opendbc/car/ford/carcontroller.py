@@ -557,8 +557,6 @@ class CarController(CarControllerBase):
       accel_pitch_compensated, regen_cap, why = accel, 0., "slope unknown"
     if not math.isfinite(v_ego):
       v_ego, why = 0., "speed unknown"
-    if CS.out.espActive:   # the brake module can cut the motor braking, 0x167 may not show it
-      regen_cap, why = 0., "ABS or ESC active"
     brake, threshold = motor_first_brake_bit(brake_last, request, accel_pitch_compensated, regen_cap, v_ego)
     brake = brake and CC.longActive
 
