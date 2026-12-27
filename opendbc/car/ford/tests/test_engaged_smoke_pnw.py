@@ -154,7 +154,7 @@ def test_oplong_smoother_brake_lights_smoke():
   ci = _make_interface(FORD.FORD_F_150_LIGHTNING_MK1, alpha_long=True)
   ci.update([])
   ci.CC._read_motor_first = lambda: None
-  ci.CC._motor_first_wanted, ci.CS.regen_cap = True, -3076.
+  ci.CC._motor_first_wanted, ci.CS.regen_cap, ci.CS.batt_limit = True, -3076., ""
   now, decided = 0, set()
   for v_ego in [0.0, 5.0, 15.0, 31.0]:
     _set_speed(ci, v_ego)

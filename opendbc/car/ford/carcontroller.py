@@ -150,6 +150,7 @@ def motor_first_brake_bit(brake: bool, request: float, accel_pitch_compensated: 
   return brake, threshold
 
 
+MOTOR_FIRST_KEY = "DisableFordSmootherBrakeLights"  # brakelamp2pnw: the opt-out toggle
 MOTOR_FIRST_LOG_FRAMES = int(10. / DT_CTRL)  # brakelamp2pnw: at most one line per 10 s about a fault
 
 LKA_LC_ENGAGED = (2, 3)  # lkafwd2pnw: LatCtlSte_D_Stat ContLatControlInProgress, RampOut
@@ -203,6 +204,7 @@ class CarController(CarControllerBase):
     self._truck_gap = veh.truck_gap  # fordgap2pnw
     self._motor_first_capable = veh.motor_first_braking  # brakelamp2pnw
     self._motor_first_wanted = False  # not DisableFordSmootherBrakeLights, read at 1 Hz; False until the first good read
+    self._motor_first_path: str | None = None
     self._motor_first = False         # the rule in force: it follows the toggle when the brake bit does not change by it
     self._motor_first_gas_off = False
     self._motor_first_err_frame = -MOTOR_FIRST_LOG_FRAMES
@@ -539,10 +541,14 @@ class CarController(CarControllerBase):
   def _read_motor_first(self) -> None:
     """brakelamp2pnw: opt-out toggle DisableFordSmootherBrakeLights. Unreadable: the stock rule, never the new one, logged every 10 s."""
     try:
-      from openpilot.common.params import Params
+      if self._motor_first_path is None:
+        from openpilot.common.params import Params
+        params = Params()
+        params.check_key(MOTOR_FIRST_KEY)   # raises in an openpilot without this toggle: get_param_path does not look, and an old file can be there
+        self._motor_first_path = params.get_param_path(MOTOR_FIRST_KEY)
       # the bytes, not get(): that gives False = "run the rule" for a damaged file. manager writes the default at every start
-      with open(Params().get_param_path("DisableFordSmootherBrakeLights"), "rb") as f:
-        self._motor_first_wanted = {b"0": True, b"1": False}[f.read()]
+      with open(self._motor_first_path, "rb") as f:
+        self._motor_first_wanted = {b"0": True, b"1": False}[f.read(2)]
     except Exception:
       self._motor_first_wanted = False
       if self.frame - self._motor_first_err_frame >= MOTOR_FIRST_LOG_FRAMES:
@@ -561,9 +567,10 @@ class CarController(CarControllerBase):
     brake = brake and CC.longActive
 
     # a switch must not drop the bit in the middle of a braking: only when both rules want the same, or when nothing asks for slowing
-    if self._motor_first != self._motor_first_wanted and (brake == self.brake_request or (request > 0. and accel_pitch_compensated > 0.)):
-      self._motor_first = self._motor_first_wanted
-      carlog.warning(f"brakelamp2pnw: Smoother Brake Lights {'ON' if self._motor_first else 'OFF'}")
+    wanted = self._motor_first_wanted and not CS.batt_limit
+    if self._motor_first != wanted and (brake == self.brake_request or (request > 0. and accel_pitch_compensated > 0.)):
+      self._motor_first = wanted
+      carlog.warning(f"brakelamp2pnw: Smoother Brake Lights {'ON' if wanted else f'OFF {CS.batt_limit}'}")
 
     if self._motor_first:
       self.brake_request = brake
@@ -580,7 +587,8 @@ class CarController(CarControllerBase):
     # uphill the truck needs drive torque also while it slows. Back at 0.2, as our slope reads about 0.2 too much uphill
     request_max, pitch_max = (0., 0.2) if self._motor_first_gas_off else (-0.2, 0.)
     self._motor_first_gas_off = self._motor_first and brake and request < request_max and accel_pitch_compensated < pitch_max
-    self._motor_first_tele = {"blOn": self._motor_first, "blBit": self.brake_request, "blCap": round(CS.regen_cap), "blT": round(threshold, 3)}
+    self._motor_first_tele = {"blOn": self._motor_first, "blBit": self.brake_request, "blCap": round(CS.regen_cap), "blT": round(threshold, 3),
+                              "blWhy": CS.batt_limit or why}
     if not self._motor_first:
       return st_gas
     return CarControllerParams.INACTIVE_GAS if self._motor_first_gas_off else gas

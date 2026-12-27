@@ -44,6 +44,9 @@ class CarState(CarStateBase):
     self.regen_cap = 0.0
     self.regen_cap_why = ""
     self._regen_cap_wanted = PnwVehicle(CP).motor_first_braking
+    # brakelamplimits2pnw: why the motor cannot be trusted to slow the truck alone, "" = it can. carcontroller.py then runs the stock rule
+    self.batt_limit = "battery state not read yet"
+    self._batt_high = self._batt_cold = False
     self.lane_change_disp_stock: dict | None = None  # lanechgui2pnw: the camera's LaneChange_Disp; None = never seen or stale
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
     if CP.transmissionType == TransmissionType.automatic:
@@ -118,6 +121,7 @@ class CarState(CarStateBase):
   PSCM_LC_STATUS_MAX_AGE_NS = 150_000_000  # lkafwd2pnw: 5 frames of the 33 Hz status, as the panda (ford.h)
   REGEN_CAP_MAX_AGE_NS = 100_000_000  # brakelamp2pnw: 10 frames of 0x167
   REGEN_CAP_STEP = 10.0  # brakelamp2pnw: Nm per 100 Hz frame
+  BATT_MAX_AGE_NS = 5_000_000_000  # brakelamplimits2pnw: 0x24C is 10 Hz and its values change slowly
   PSCM_LC_MISSING_LOG_S = 2.0  # lkafwd2pnw: startup grace before "never received" is an error
   # lkafwd2pnw: Lane_Assist_Data1 is 33 Hz. Over the panda's hand-over hold (ford.h FORD_LKA_HOLD_FRAMES: 7 camera frames,
   # first forwarded frame after about 240 ms), and with LKA_FWD_CHECK_FRAMES under the PSCM's 1 s receive timeout
@@ -141,6 +145,8 @@ class CarState(CarStateBase):
     why, cap = "", 0.0
     if esp_active:   # the brake module can cut the motor braking, 0x167 may not show it
       why = "ABS or ESC active"
+    elif cp.vl["DesiredTorqBrk"]["PrplDrgCtlActv_B_Actl"]:   # without ABS: the wheels slip under the motor braking
+      why = "motor braking cut by the brake module"
     elif "VehicleOperatingModes" not in cp.vl:
       why = "motor limit 0x167 not in the parser"
     elif not self._age_ok(cp, "VehicleOperatingModes", "PrplWhlRgenMn_Tq_Actl", self.REGEN_CAP_MAX_AGE_NS):
@@ -153,6 +159,19 @@ class CarState(CarStateBase):
         why = "motor limit 0x167 invalid"
     self.regen_cap_why = why
     return max(cap, self.regen_cap - self.REGEN_CAP_STEP)
+
+  def _read_batt_limit(self, cp) -> str:
+    """brakelamplimits2pnw: 0x167 was never recorded with a full or a cold battery. Missing, old or invalid data is a limit too. Never makes
+    canValid false: ignore_alive (ENERGY_MSGS), and indexed only after the `in` check."""
+    msg = "Battery_Traction_4_FD1"
+    if msg not in cp.vl or not self._age_ok(cp, msg, "BattTrac_Te_Actl", self.BATT_MAX_AGE_NS):
+      return "battery state missing or older than 5 s"
+    soc, temp = cp.vl[msg]["BattTracSoc2_Pc_Actl"], cp.vl[msg]["BattTrac_Te_Actl"]
+    if soc > 100. or temp > 100.:   # 163.82 = not known, 461 and 461.5 = unknown and fault; a frame of zeros is -50 C
+      return "battery state invalid"
+    self._batt_high = soc > (93. if self._batt_high else 95.)
+    self._batt_cold = temp < 8. or (self._batt_cold and temp <= 10.)
+    return "battery over 95 %" if self._batt_high else "battery under 8 C" if self._batt_cold else ""
 
   def _read_pscm_lc_state(self, cp) -> int | None:
     """lkafwd2pnw: LatCtlSte_D_Stat, or None while it was never received or is stale. The parser returns
@@ -336,6 +355,7 @@ class CarState(CarStateBase):
 
     if self._regen_cap_wanted:
       self.regen_cap = self._read_regen_cap(cp, ret.espActive)
+      self.batt_limit = self._read_batt_limit(cp)
     self._read_pro_power(cp)
     self._publish_car_gps(cp)
     # everdrive2pnw: last, alongside the other two /dev/shm telemetry publishers, and AFTER every

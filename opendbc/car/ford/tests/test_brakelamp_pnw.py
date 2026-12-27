@@ -7,7 +7,6 @@ import importlib.util
 import json
 import math
 import sys
-import types
 from types import SimpleNamespace
 
 import numpy as np
@@ -41,7 +40,7 @@ def make(monkeypatch):
     cc = truck.ci.CC
     assert cc._motor_first_capable
     cc._motor_first_wanted = cc._motor_first = on   # as after a start with openpilot off
-    truck.ci.CS.regen_cap, truck.ci.CS.regen_cap_why = cap, ""
+    truck.ci.CS.regen_cap, truck.ci.CS.regen_cap_why, truck.ci.CS.batt_limit = cap, "", ""
     return truck
   return _make
 
@@ -257,7 +256,7 @@ def test_unknown_slope_or_speed_gives_the_stock_bit(make, ned, v):
   A speed that is not a number is checked in this step only: in the whole controller accel is then NaN and the message cannot be packed, as
   with the stock rule. The speed is a 16 bit integer in CAN, so it does not happen in the truck."""
   cc = make().ci.CC
-  cs = SimpleNamespace(regen_cap=FULL, regen_cap_why="", out=SimpleNamespace(vEgo=v))
+  cs = SimpleNamespace(regen_cap=FULL, regen_cap_why="", batt_limit="", out=SimpleNamespace(vEgo=v))
   for was in (False, True):
     for request, accel in ((0., -0.6), (0.05, -0.4), (-0.05, 0.93), (-0.05, 0.2), (-0.3, -0.3), (-0.45, -0.1), (0.4, 0.4)):
       p = accel + math.sin(ned[1]) * ACCELERATION_DUE_TO_GRAVITY if ned else accel
@@ -353,7 +352,7 @@ def test_a_weaker_motor_counts_at_once():
   assert ci.CS.regen_cap == -300.
 
 
-@pytest.mark.parametrize("sig", ["AbsActv_B_Actl", "StabCtlBrkActv_B_Actl"])
+@pytest.mark.parametrize("sig", ["AbsActv_B_Actl", "StabCtlBrkActv_B_Actl", "PrplDrgCtlActv_B_Actl"])
 def test_abs_or_esc_drops_the_motor_braking_at_once_and_it_comes_back_slowly(sig):
   """from the CAN frames; 0x167 still shows the full motor braking"""
   ci, packer = car(), CANPacker("ford_lincoln_base_pt")
@@ -361,7 +360,56 @@ def test_abs_or_esc_drops_the_motor_braking_at_once_and_it_comes_back_slowly(sig
     active = 400 <= i < 420
     ci.update([(i * 10_000_000, can_frames(-3076, 0) + [CanData(*packer.make_can_msg("DesiredTorqBrk", 0, {sig: active}))])])
     assert ci.CS.regen_cap == (max(-3076., -10. * i) if i < 400 else 0. if active else max(-3076., -10. * (i - 419))), i
-    assert (ci.CS.regen_cap_why == "ABS or ESC active") is active
+    assert ci.CS.regen_cap_why == ("" if not active else "motor braking cut by the brake module" if "PrplDrg" in sig else "ABS or ESC active")
+
+
+# --- the battery limits
+
+def battery(soc, temp):
+  return CanData(*CANPacker("ford_lincoln_base_pt").make_can_msg("Battery_Traction_4_FD1", 0, {"BattTracSoc2_Pc_Actl": soc, "BattTrac_Te_Actl": temp}))
+
+
+HIGH, COLD, INVALID, OLD = "battery over 95 %", "battery under 8 C", "battery state invalid", "battery state missing or older than 5 s"
+
+
+def test_battery_limits_with_a_gap_from_the_can_frames():
+  ci, t = car(), 0
+  assert ci.CS.batt_limit == OLD   # before the first frame
+  for soc, temp, want in ((58., 14.5, ""), (95., 14.5, ""), (95.1, 14.5, HIGH), (93.1, 14.5, HIGH), (93., 14.5, ""), (94.9, 14.5, ""),
+                          (58., 8., ""), (58., 7.5, COLD), (58., 10., COLD), (58., 10.5, ""), (58., 8., ""), (96., 7., HIGH), (90., 9., COLD),
+                          (163.82, 14.5, INVALID), (58., 461., INVALID), (58., 461.5, INVALID), (58., 14.5, ""), (0., -50., COLD)):
+    t += 100_000_000
+    ci.update([(t, [battery(soc, temp)])])
+    assert ci.CS.batt_limit == want, (soc, temp)
+
+
+def test_a_battery_message_that_stops_is_a_limit_and_never_invalid_can():
+  ci = car()
+  parser = next(p for p in ci.can_parsers.values() if p.bus == 0)
+  for i in range(1, 2001):
+    ci.update([(i * 10_000_000, [battery(58., 14.5)] if i <= 200 and i % 10 == 0 else [])])
+    assert ci.CS.batt_limit == ("" if 10 <= i <= 700 else OLD), i
+  state = parser.message_states[parser.dbc.name_to_msg["Battery_Traction_4_FD1"].address]
+  assert state.ignore_alive and state.valid(parser._last_update_nanos, False)
+
+
+@pytest.mark.parametrize("limit", [HIGH, OLD])
+def test_a_battery_limit_in_a_light_slowing_waits_and_then_is_the_stock_rule(make, limit):
+  truck, stock = make(), make(on=False)
+  assert truck.run(-0.3, [20.] * 60)[-1].brake == 0   # the motor alone
+  truck.ci.CS.batt_limit = limit
+  assert all(m.brake == 0 and m.gas == pytest.approx(-0.3, abs=0.006) for m in truck.run(-0.3, [20.] * 200))   # no jolt
+  assert truck.ci.CC._motor_first and truck.ci.CC._motor_first_tele["blWhy"] == limit
+  assert truck.run(-1., [20.] * 40)[-1].brake == 1 and not truck.ci.CC._motor_first   # both rules brake
+  for t in (truck, stock):
+    t.run(0.5, [20.] * 40)
+  for args in road(3):
+    assert truck.run(*args) == stock.run(*args)
+  assert truck.run(0.5, [20.] * 40)[-1].brake == 0 and truck.run(-0.3, [20.] * 60)[-1].brake == 1
+  truck.ci.CS.batt_limit = ""
+  assert truck.run(-0.3, [20.] * 100)[-1].brake == 1   # back in range in a braking: the bit stays
+  truck.run(0.3, [20.] * 60)
+  assert truck.ci.CC._motor_first and truck.run(-0.3, [20.] * 60)[-1].brake == 0
 
 
 def test_missing_messages_never_make_the_car_invalid():
@@ -380,43 +428,82 @@ def test_missing_messages_never_make_the_car_invalid():
 
 # --- toggle and telemetry
 
+def read_real_param(monkeypatch, tmp_path, cc):
+  """the real Params class in its own folder"""
+  from openpilot.common.params import Params
+  monkeypatch.setenv("PARAMS_ROOT", str(tmp_path))
+  del cc._read_motor_first
+  return Params(), lines_of(monkeypatch)
+
+
+def lines_of(monkeypatch):
+  lines = []
+  monkeypatch.setattr(cc_mod.carlog, "exception", lambda m, *a: lines.append(m))
+  return lines
+
+
 def test_toggle_read(monkeypatch, make, tmp_path):
   """opt-out: a file with 0 runs the rule, everything else is the stock rule"""
   truck = make(on=False)
   cc = truck.ci.CC
-  del cc._read_motor_first
-  file, lines = tmp_path / "DisableFordSmootherBrakeLights", []
-  monkeypatch.setitem(sys.modules, "openpilot.common.params",
-                      types.SimpleNamespace(Params=lambda: SimpleNamespace(get_param_path=lambda key: str(tmp_path / key))))
-  monkeypatch.setattr(cc_mod.carlog, "exception", lambda m, *a: lines.append(m))
-  for value, want in ((b"0", True), (b"1", False), (b"0", True)):   # within 1 s, no restart
-    file.write_bytes(value)
+  params, lines = read_real_param(monkeypatch, tmp_path, cc)
+  path = params.get_param_path(cc_mod.MOTOR_FIRST_KEY)
+  for disabled in (False, True, False):   # within 1 s, no restart
+    params.put_bool(cc_mod.MOTOR_FIRST_KEY, disabled)
     truck.run(0.5, [20.] * 102)
-    assert cc._motor_first_wanted is cc._motor_first is want and not lines
-  for bad in (None, b"", b"x", b"0\n", b"00", b"False"):
+    assert cc._motor_first_wanted is cc._motor_first is not disabled and not lines
+  monkeypatch.setitem(sys.modules, "openpilot.common.params", None)   # Params() is made only once
+  for bad in (None, b"", b"x", b"1\n", b"0\n", b"00", b"False"):
     if bad is None:
-      file.unlink()
+      params.remove(cc_mod.MOTOR_FIRST_KEY)
     else:
-      file.write_bytes(bad)
+      with open(path, "wb") as f:
+        f.write(bad)
     lines.clear()
     cc._motor_first_err_frame = -cc_mod.MOTOR_FIRST_LOG_FRAMES
     truck.run(0.5, [20.] * 300)
     assert not cc._motor_first and len(lines) == 1 and "the stock brake rule applies" in lines[0]
-    file.write_bytes(b"0")
+    params.put_bool(cc_mod.MOTOR_FIRST_KEY, False)
     truck.run(0.5, [20.] * 102)
     assert cc._motor_first   # readable again
 
 
-def test_a_read_error_in_a_braking_does_not_drop_the_bit(monkeypatch, make):
-  truck = make(on=True)
+def test_opt_out_is_the_stock_rule_from_the_first_frame(monkeypatch, make, tmp_path):
+  """card starts again in a light slowing"""
+  truck, stock = Truck(monkeypatch, True), make(on=False)   # Truck: as the constructor leaves it
   cc = truck.ci.CC
-  assert truck.run(-0.3, [20.] * 60)[-1].brake == 0
-  assert truck.run(-1., [20.] * 60)[-1].brake == 1
+  truck.ci.CS.regen_cap, truck.ci.CS.batt_limit = FULL, ""
+  params, lines = read_real_param(monkeypatch, tmp_path, cc)
+  params.put_bool(cc_mod.MOTOR_FIRST_KEY, True)
+  for _ in range(150):
+    assert truck.run(-0.3, [20.]) == stock.run(-0.3, [20.]) and not cc._motor_first
+  assert cc.brake_request and not lines
+
+
+def test_an_openpilot_without_the_toggle_runs_the_stock_rule(monkeypatch, make, tmp_path):
+  """after a rollback of openpilot alone the file can still be there"""
+  truck = make(on=False)
+  params, lines = read_real_param(monkeypatch, tmp_path, truck.ci.CC)
+  monkeypatch.setattr(cc_mod, "MOTOR_FIRST_KEY", "NotRegisteredBrakeLamp")
+  with open(params.get_param_path("NotRegisteredBrakeLamp"), "wb") as f:
+    f.write(b"0")
+  truck.run(0.5, [20.] * 102)
+  assert not truck.ci.CC._motor_first_wanted and not truck.ci.CC._motor_first and len(lines) == 1
+
+
+@pytest.mark.parametrize("before,request_accel,slope,bit,end", [(-0.6, -0.35, 1., 1, -0.2), (0.5, -0.3, 0., 0, -1.)])
+def test_a_read_error_in_a_braking_waits_until_both_rules_want_the_same_bit(monkeypatch, make, before, request_accel, slope, bit, end):
+  """uphill the new rule holds the bit and the stock rule would drop it; in light slowing on a flat road it is the other way round"""
+  truck, pitch = make(on=True), pitch_of(slope)
+  cc = truck.ci.CC
+  truck.run(before, [20.] * 60, pitch)
+  assert truck.run(request_accel, [20.] * 60, pitch)[-1].brake == bit
+  assert make_stock_bit(bool(bit), cc.accel + slope) != bool(bit)   # else this test shows nothing
+  lines = lines_of(monkeypatch)
   del cc._read_motor_first
-  monkeypatch.setitem(sys.modules, "openpilot.common.params", types.SimpleNamespace(Params=lambda: 1 / 0))
-  monkeypatch.setattr(cc_mod.carlog, "exception", lambda *a: None)
-  assert all(m.brake == 1 for m in truck.run(-1., [20.] * 102)) and not cc._motor_first
-  assert truck.run(-0.3, [20.] * 60)[-1].brake == 1   # the stock rule
+  cc._motor_first_path = "/nonexistent"
+  assert all(m.brake == bit for m in truck.run(request_accel, [20.] * 200, pitch)) and cc._motor_first and lines
+  assert truck.run(end, [20.] * 40, pitch)[-1].brake == (end == -1.) and not cc._motor_first
 
 
 def test_telemetry(make):
@@ -425,4 +512,4 @@ def test_telemetry(make):
   truck.ci.CC._latstat_params = SimpleNamespace(put_nonblocking=lambda k, v: put.append((k, v)))
   truck.run(-1., [20.] * 60)
   assert put[-1][0] == "FordLatStatus"
-  assert {k: v for k, v in put[-1][1].items() if k[:2] == "bl"} == {"blOn": True, "blBit": True, "blCap": -3076, "blT": -0.43}
+  assert {k: v for k, v in put[-1][1].items() if k[:2] == "bl"} == {"blOn": True, "blBit": True, "blCap": -3076, "blT": -0.43, "blWhy": ""}
