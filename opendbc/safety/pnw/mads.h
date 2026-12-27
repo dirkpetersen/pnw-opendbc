@@ -24,13 +24,8 @@ static bool mads_falling(const MADSBinaryState state) {
 static void mads_exit_controls(uint32_t reason) {
   // with MADS off nothing in this file changes the state
   if (safety.mads.system_enabled) {
-    // always track this as a pending reason
+    // always track this as a pending reason, any reason but OP_DISENGAGE also refuses the late-brake re-latch below
     safety.mads.current_disengage.pending_reasons |= reason;
-
-    // madsbrakerace2pnw: any reason other than the openpilot disengage itself ends a pending late-brake re-latch
-    if (reason != MADS_DISENGAGE_REASON_OP_DISENGAGE) {
-      safety.mads.op_disengage_pending = false;
-    }
   }
 
   if (safety.controls_allowed_lateral) {

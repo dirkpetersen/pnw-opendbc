@@ -424,6 +424,12 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
       for i in (1, 2, 1):
         self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, self.PATH_ANGLE_UNIT, i * table_can / self.DEG_TO_CAN, 0)))
 
+  def test_refused_frame_without_authority_is_not_tracked(self):
+    self._reset_curvature_measurement(0, 5.)
+    self.safety.set_controls_allowed(False)
+    self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0, 10 / self.DEG_TO_CAN, 0)))
+    self.assertEqual(self.safety.get_desired_curvature_last(), 0)
+
   def test_reset_latch_tracks_sent_curvature(self):
     """A frame that passes because of the latch reaches the PSCM, so the next one is checked against it"""
     self._reset_curvature_measurement(0, 5.)
@@ -514,7 +520,8 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
     # previous bucket still counts within the half interval
     self.safety.set_timer(half + 2 * common.RT_INTERVAL // 5)
     self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0, 0, 0, increment_timer=False)))
-    self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0, 0, 0, increment_timer=False)))
+    self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0, 1 / self.DEG_TO_CAN, 0, increment_timer=False)))
+    self.assertEqual(self.safety.get_desired_curvature_last(), 0)
 
     # both buckets clear after a full interval
     self.safety.set_timer(half + common.RT_INTERVAL)
@@ -1031,6 +1038,41 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
     self._tx(self._lka_angle_msg(False))
     self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, 0.03, 0, 0)))
 
+  def test_curvature_error_uses_the_newest_speed(self):
+    """The error checks start above 10 m/s of the newest speed sample, not of an older one"""
+    low, high = self.CURVATURE_ERROR_MIN_SPEED - 1, self.CURVATURE_ERROR_MIN_SPEED + 1
+
+    def set_newest_speed(curvature, old, new):
+      self._drain_reset_latch()
+      self._reset_curvature_measurement(curvature, old)
+      self._rx(self._speed_msg(new))
+      self._rx(self._speed_msg_2(new))
+      self.safety.set_controls_allowed(True)
+
+    for old, new in ((low, high), (high, low)):
+      with self.subTest(old=old, new=new):
+        # angle mode: the shadow curvature is outside the error band
+        set_newest_speed(0, old, new)
+        self._tx(self._lka_angle_msg(True, shadow_curvature=0.01))
+        self.assertEqual(new == low, self._tx(self._lat_ctl_msg(True, 0, self.PATH_ANGLE_UNIT, 0, 0)))
+        self._tx(self._lka_angle_msg(False))
+
+        # curvature: the table is skipped on the way back to the error band
+        set_newest_speed(0.01, old, new)
+        step = self._get_max_curvature_delta_can(low)
+        self.assertGreater(step, self._get_max_curvature_table_delta_can(low))
+        self.assertEqual(new == high, self._tx(self._lat_ctl_msg(True, 0, self.PATH_ANGLE_UNIT, step / self.DEG_TO_CAN, 0)))
+
+  def test_angle_mode_curvature_still_rate_checked(self):
+    """A curvature next to the path angle gets the normal curvature checks, also in angle mode"""
+    self._drain_reset_latch()
+    self._reset_curvature_measurement(0, 15.)
+    self.safety.set_controls_allowed(True)
+    self._tx(self._lka_angle_msg(True))
+    max_can = min(self._get_max_curvature_table_delta_can(15.), self._get_max_curvature_delta_can(15.))
+    self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, self.PATH_ANGLE_UNIT, (max_can + 1) / self.DEG_TO_CAN, 0)))
+    self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, self.PATH_ANGLE_UNIT, max_can / self.DEG_TO_CAN, 0)))
+
   def test_curvature_zero_step_still_roc_checked(self):
     """BLOCKER (Gemini): in CURVATURE mode (angle mode NOT corroborated), a command of exactly 0
     must NOT skip steer_angle_cmd_checks's result. The pre-fix code (`if (desired_curvature != 0)
@@ -1267,6 +1309,10 @@ class TestFordSafetyBase(common.CarSafetyTest, MadsLateralOnBrakeTestBase):
     else:
       self.fail("camera Lane_Assist_Data1 never forwarded after the hold")
     self.assertFalse(self._tx(self._lat_ctl_msg(True, 0, 0.35, 0, 0)), "stale angle-mode bit still unlocks the wide range")
+    # a blocked camera frame changes nothing: the PSCM still has openpilot's frame
+    self._tx(self._lka_angle_msg(True))
+    self.assertFalse(self._cam_lka_forwarded())
+    self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, 0.35, 0, 0)))
     # openpilot's next own frame sets it again
     self._tx(self._lka_angle_msg(True))
     self.assertTrue(self._tx(self._lat_ctl_msg(True, 0, 0.35, 0, 0)))

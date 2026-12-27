@@ -134,6 +134,30 @@ class MadsLateralOnBrakeTestBase(abc.ABC):
     self._mads_brake(False)
     self.assertTrue(self.safety.get_controls_allowed_lateral())
 
+  def test_mads_pause_mode_held_brake_stays_paused(self):
+    self._mads_apply(True, MadsSteeringModeOnBrake.PAUSE)
+    self._mads_engage()
+    for _ in range(5):
+      self._mads_brake(True)
+      self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._mads_brake(False)
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+  def test_mads_pause_mode_release_needs_the_brake_as_only_reason(self):
+    # a second reason while the brake is held
+    self._mads_apply(True, MadsSteeringModeOnBrake.PAUSE)
+    self._mads_engage()
+    self._mads_brake(True)
+    self.safety.set_acc_main_on(False)
+    self._mads_brake(True)
+    self._mads_brake(False)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    # lateral was never on
+    self._mads_reinit_safety_mode()
+    self._mads_brake(True)
+    self._mads_brake(False)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+
   def test_mads_cancel_drops_lateral(self):
     """pnw addition beyond upstream: openpilot losing controls for a NON-brake reason (a CANCEL
     press, a fault, anything) also ends lateral authority. Without this the panda would keep
@@ -172,6 +196,26 @@ class MadsLateralOnBrakeTestBase(abc.ABC):
       self._mads_engage()
       self._mads_brake(True)
     self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+  def test_mads_bits_are_independent_of_the_other_bits(self):
+    """Each MADS bit works alone and next to any other alternative experience bit."""
+    lat = ALTERNATIVE_EXPERIENCE
+    for other in (0, 0xFFFF & ~(lat.ENABLE_MADS | lat.MADS_DISENGAGE_LATERAL_ON_BRAKE | lat.MADS_PAUSE_LATERAL_ON_BRAKE)):
+      for mode_bit, after_brake, after_release in ((0, True, True), (lat.MADS_DISENGAGE_LATERAL_ON_BRAKE, False, False),
+                                                   (lat.MADS_PAUSE_LATERAL_ON_BRAKE, False, True)):
+        with self.subTest(other=other, mode_bit=mode_bit):
+          self.safety.set_alternative_experience(other | lat.ENABLE_MADS | mode_bit)
+          self._mads_reinit_safety_mode()
+          self._mads_brake(False)
+          self._mads_engage()
+          self.assertTrue(self.safety.get_controls_allowed_lateral())
+          self._mads_brake(True)
+          self.assertEqual(after_brake, self.safety.get_controls_allowed_lateral())
+          self._mads_brake(False)
+          self.assertEqual(after_release, self.safety.get_controls_allowed_lateral())
+      self.safety.set_alternative_experience(other)
+      self._mads_reinit_safety_mode()
+      self.assertFalse(self.safety.get_mads_system_enabled())
 
   def test_mads_bit_only_applied_at_safety_mode_init(self):
     """alternative_experience is latched into the MADS state machine by set_safety_hooks, not
@@ -445,11 +489,28 @@ class MadsLateralOnBrakeTestBase(abc.ABC):
     self._mads_apply(True, MadsSteeringModeOnBrake.REMAIN_ACTIVE)
     self._mads_engage()
     self._mads_disengage_no_brake()
-    self.safety.set_timer(MADS_BRAKE_RELATCH_US + 1000)   # past the bound
+    self.safety.set_timer(MADS_BRAKE_RELATCH_US + 1)   # past the bound
     self._mads_brake(True)
     self.assertFalse(self.safety.get_controls_allowed_lateral(),
                      "a brake after the window must not re-latch")
     self.assertFalse(self._mads_lateral_tx())
+
+  def test_mads_late_brake_ignored_after_a_new_engagement(self):
+    """The window of an old disengagement must not do anything once openpilot is engaged again."""
+    self._mads_apply(True, MadsSteeringModeOnBrake.REMAIN_ACTIVE)
+    self._mads_engage()
+    self._mads_disengage_no_brake()
+    self._mads_engage()
+    self._mads_brake(True)
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    # a request left over from that brake would latch lateral again after this
+    self.safety.safety_heartbeat(True, False)
+    for _ in range(3):
+      self.safety.safety_heartbeat_check()
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._mads_brake(True)
+    self._mads_brake(False)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
 
   def test_mads_late_brake_never_relatches_in_disengage_mode(self):
     """With DISENGAGE selected (stock behaviour) the window must not exist at all."""

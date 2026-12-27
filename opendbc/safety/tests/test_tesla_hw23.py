@@ -7,6 +7,7 @@ from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.tesla.values import CarControllerParams, TeslaSafetyFlags
 from opendbc.car.structs import CarParams
 from opendbc.car.vehicle_model import VehicleModel
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.common as common
 from opendbc.safety.tests.common import CANPackerSafety, away_round, round_speed
@@ -36,6 +37,20 @@ def round_angle(apply_angle, can_offset=0):
   # 0.49999_ == 0.5
   rnd_offset = 1e-5 if apply_angle >= 0 else -1e-5
   return away_round(apply_angle_can + rnd_offset) * 0.1 - 1638.35
+
+
+class TestTeslaLegacyIgnition(common.CanIgnitionSafetyTest):
+  IGNITION_VALUES = range(2)
+  IGNITION_ON_VALUES = {1}  # GTW_status->GTW_accessoryPowerRail
+  IGNITION_COUNTER_MOD = 16
+  IGNITION_BUSES = (0, 1)  # depends on the harness
+
+  def _ignition_msg(self, value, counter=None, bus=0):
+    assert counter is not None  # IGNITION_COUNTER_MOD is set
+    return common.make_msg(bus, 0x348, dat=bytes([value, 0, 0, 0, 0, 0, counter, 0]))
+
+  def test_ignition_buses_independent(self):
+    self.skipTest("the msg is on one bus only, so both share one counter")
 
 
 class TeslaLegacyLateralBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
@@ -403,6 +418,37 @@ class TestTeslaHW3Safety(TeslaLegacyLateralBase, MadsLateralOnBrakeTestBase):
     # the Raven EPAS and DAS msgs differ from the older cars, the chassis msgs don't
     self.packer = CANPackerSafetyMulti("tesla_raven_party", "tesla_can")
     self.packer_chassis = self.packer
+
+  def test_cruise_states(self):
+    for state in range(8):
+      with self.subTest(state=state):
+        self._rx(self._di_state(0))
+        self._rx(self._di_state(state))
+        self.assertEqual(state in (2, 3, 4, 6, 7), self.safety.get_controls_allowed())
+
+  def test_safety_param_flags(self):
+    """No hardware flag is HW2, and bits that are not a hardware flag do not change the hardware"""
+    flags = TeslaSafetyFlags
+    hw3_external = int(flags.FLAG_HW3 | flags.FLAG_EXTERNAL_PANDA)
+    # param, bus of DI_state, sends DAS_steeringControl, DAS_control HW1, DAS_control HW2/3
+    for param, chassis_bus, expected in ((0, 0, (True, False, False)), (int(flags.FLAG_HW1), 0, (True, True, False)),
+                                         (int(flags.FLAG_HW3) | 1, 1, (True, False, False)), (hw3_external | 1, None, (False, False, True))):
+      with self.subTest(param=param):
+        self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ENABLE_MADS)
+        self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, param)
+        self.assertEqual(chassis_bus == 1, self.safety.get_mads_system_enabled())  # only the internal HW3 panda
+        self.safety.init_tests()
+        for bus in (0, 1):
+          self.safety.set_controls_allowed(False)
+          for state in (0, 2):
+            self._rx(self.packer.make_can_msg_safety("DI_state", bus, {"DI_cruiseState": state, "DI_speedUnits": 1}))
+          self.assertEqual(bus == chassis_bus, self.safety.get_controls_allowed())
+        self.safety.set_controls_allowed(True)
+        no_accel = {"DAS_accelMin": 0, "DAS_accelMax": 0}
+        sent = (self._tx(self._angle_cmd_msg(0, True)),
+                self._tx(CANPackerSafety("tesla_can").make_can_msg_safety("DAS_control", 0, no_accel)),  # 0x2b9
+                self._tx(self.packer_powertrain.make_can_msg_safety("DAS_control", 0, no_accel)))  # 0x2bf
+        self.assertEqual(expected, sent)
 
   # --- MadsLateralOnBrakeTestBase hooks ------------------------------------
 
