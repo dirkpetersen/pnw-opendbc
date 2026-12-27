@@ -33,9 +33,10 @@ class Reader:
     self.me = SimpleNamespace(LEAD_OBJECT_MSG=CarState.LEAD_OBJECT_MSG, _age_ok=CarState._age_ok, _lead_object_ok_ns=0, _lead_object_bad_ns=0,
                               _lead_object_lost=False)
 
-  def __call__(self, d=None, conf=3, dt=50 * MS):
+  def __call__(self, d=None, conf=1, dt=50 * MS, cls=1, lat=0.):
     self.ns += dt
-    msgs = [] if d is None else [self.pack.make_can_msg(CarState.LEAD_OBJECT_MSG, 2, {"CmbbObjDistLong_L_Actl": d, "CmbbObjConfdnc_D_Stat": conf})]
+    msgs = [] if d is None else [self.pack.make_can_msg(CarState.LEAD_OBJECT_MSG, 2, {
+      "CmbbObjDistLong_L_Actl": d, "CmbbObjConfdnc_D_Stat": conf, "CmbbObjClass_D_Stat": cls, "CmbbObjDistLat_L_Actl": lat})]
     self.parser.update([(self.ns, msgs)])
     return CarState._read_lead_object(self.me, self.parser)
 
@@ -50,6 +51,13 @@ def test_the_distance_and_the_codes_that_are_no_distance(monkeypatch):
   assert read(12.3) == pytest.approx(12.3)
   assert all(math.isnan(read(*x)) for x in ((12.3, 0), (0.,), (95.,), (102.2,), (102.3,)))
   assert read(9.) == 9. and read() == 9. and math.isnan(read(dt=300 * MS)), "too old"
+  assert read.lines == []
+
+
+def test_only_a_vehicle_in_front_of_us_counts(monkeypatch):
+  read = Reader(monkeypatch)
+  assert [c for c in range(16) if not math.isnan(read(10., cls=c))] == [1, 2, 3, 6]
+  assert [x for x in (-25.5, -3.5, -1.6, -1.4, -.7, .2, 1.4, 1.6, 3.5, 25.5, 25.6) if not math.isnan(read(10., lat=x))] == [-1.4, -.7, .2, 1.4]
   assert read.lines == []
 
 

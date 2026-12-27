@@ -32,6 +32,8 @@ GAP_MAX_AGE_NS = 2_000_000_000
 # autostart2pnw: Steer_Assist_Data comes at 20 Hz; over 95 m are the no-data codes (102.2 up) and false objects
 LEAD_OBJECT_MAX_AGE_NS = 300_000_000
 LEAD_OBJECT_MAX_DIST = 95.
+LEAD_OBJECT_MAX_LAT = 1.5   # m: a car in front was at -0.7 to +0.2 on 2026-12-26. 25.5 = no data, 25.6 = faulty
+LEAD_OBJECT_CLASSES = (1, 2, 3, 6)   # vehicle, motorcycle, truck, unclassified vehicle: not a pedestrian, bicycle or unknown
 LEAD_OBJECT_FAULTY = 102.25   # m, raw 1023 = 102.3 m. 102.2 is "no object", which is normal
 LEAD_OBJECT_LOST_NS = 5_000_000_000
 LEAD_OBJECT_BACK_NS = 1_000_000_000   # so long without a fault before "there again"
@@ -408,7 +410,10 @@ class CarState(CarStateBase):
     if lost != self._lead_object_lost:
       self._lead_object_lost = lost
       carlog.warning(f"autostart2pnw: Ford's lead object (0x3D7) is {'missing or faulty, no start by it' if lost else 'there again'}")
-    return float(d) if ok and vl["CmbbObjConfdnc_D_Stat"] != 0 and 0. < d < LEAD_OBJECT_MAX_DIST else float("nan")
+    # confidence 1 (low) must do: a car right in front never had more in the rlogs of 2026-12-26
+    is_car = ok and vl["CmbbObjConfdnc_D_Stat"] != 0 and vl["CmbbObjClass_D_Stat"] in LEAD_OBJECT_CLASSES and \
+             abs(vl["CmbbObjDistLat_L_Actl"]) <= LEAD_OBJECT_MAX_LAT
+    return float(d) if is_car and 0. < d < LEAD_OBJECT_MAX_DIST else float("nan")
 
   def _read_gap_setting(self, cp_cam) -> int | None:
     """fordgap2pnw: 1 to 4, or None with the reason in the log (each new reason, at most one line per GAP_LOG_S).
