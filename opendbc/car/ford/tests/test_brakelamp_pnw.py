@@ -215,7 +215,7 @@ def test_a_switch_in_a_braking_does_not_drop_the_bit(make, first):
       stock = make_stock_bit(bit, p)
       if cc._motor_first != was:
         changes += 1
-        both_brake = motor_first_brake_bit(bit, request, p, FULL, v)[0] and stock and request < -0.5   # below -0.5 no rule sends gas
+        both_brake = motor_first_brake_bit(bit, request, p, FULL, v)[0] and stock and (request < -0.5 or request >= 0.)   # there both send the same gas
         assert (request > 0. and p > 0.) or both_brake
   assert changes > 20
 
@@ -238,6 +238,26 @@ def test_a_switch_in_a_light_braking_changes_no_byte(make, request_accel, pitch,
     switch(on)
     assert all(m == before for m in truck.run(request_accel, [20.] * 100, pitch)) and cc._motor_first is first
   assert all(m.gas == -5. and m.brake == 1 for m in truck.run(-0.6, [20.] * 40, pitch)) and cc._motor_first is not first
+
+
+def test_a_full_battery_on_a_long_downgrade_switches_without_a_step(make):
+  """65 mph, 3 % down: request at most +0.2, so never above 0 with the slope; both rules brake"""
+  truck, stock, down = make(), make(on=False), -math.atan(0.03)
+  cc, cs = truck.ci.CC, truck.ci.CS
+
+  def soc(t, value):
+    truck.ci.update([(t, [battery(value, 14.5)])])
+    cs.regen_cap = FULL   # 0x167 still shows the full motor braking
+  soc(100_000_000, 95.)
+  truck.run(-0.2, [29.] * 60, down)
+  before = truck.run(0.1, [29.] * 60, down)[-1]
+  assert before.brake == 1 and cc._motor_first and cs.batt_limit == ""
+  soc(200_000_000, 95.1)
+  assert all(m == before for m in truck.run(0.1, [29.] * 10, down)) and not cc._motor_first
+  stock.run(-0.2, [29.] * 60, down)
+  for request in (0.1, 0.15, 0.2, 0.05, 0., -0.1, 0.2):
+    assert truck.run(request, [29.] * 60, down)[-1] == stock.run(request, [29.] * 60, down)[-1]
+  assert cc.brake_request   # the new rule lets go at +0.18
 
 
 def test_a_switch_waits_in_a_slowing_without_brakes(make):
@@ -435,11 +455,31 @@ def test_after_bad_battery_data_ten_seconds_of_good_data(bad):
       yield i, ci.CS.batt_limit
   want = INVALID if bad else OLD
   assert not any(limit for _, limit in run(1, 20, (58., 14.5)))
-  assert [limit for _, limit in run(20, 80, bad)][-1] == want
+  assert all(limit == (want if bad or i > 69 else "") for i, limit in run(20, 80, bad))   # invalid counts at once, silence after 5 s
   assert all(limit == (want if i < 179 else "") for i, limit in run(80, 200, (58., 14.5)))
   for k in range(20):   # comes and goes: no change to and fro
     assert all(limit == INVALID for _, limit in run(200 + 10 * k, 205 + 10 * k, (58., 461.)))
     assert all(limit == INVALID for _, limit in run(205 + 10 * k, 210 + 10 * k, (58., 14.5)))
+
+
+@pytest.mark.parametrize("gap,ends", [(50, False), (12, False), (10, True)])   # x 0.1 s
+def test_silence_is_not_good_battery_data(gap, ends):
+  """after a fault, single frames with silence in between"""
+  ci = car()
+  ci.update([(100_000_000, [battery(58., 14.5)])])
+  limits = []
+  for i in range(2, 600):
+    ci.update([(i * 100_000_000, [battery(58., 14.5)] if i >= 100 and i % gap == 0 else [])])
+    limits.append(ci.CS.batt_limit)
+  assert limits[60] == OLD and all(limit == OLD for limit in limits[60:190])
+  assert ("" in limits[60:]) is ends and (not ends or limits[-1] == "")
+
+
+def test_a_late_first_battery_message_counts_at_once():
+  ci = car()
+  for i in range(1, 700):
+    ci.update([(i * 100_000_000, [battery(58., 14.5)] if i >= 650 else [])])
+    assert ci.CS.batt_limit == (NEVER if i < 650 else "")
 
 
 @pytest.mark.parametrize("updates", [0, 1, 700])
@@ -583,9 +623,11 @@ def test_opt_out_is_the_stock_rule_from_the_first_frame(monkeypatch, make, tmp_p
   truck.ci.CS.regen_cap, truck.ci.CS.batt_limit = FULL, ""
   params, lines = read_real_param(monkeypatch, tmp_path, cc)
   params.put_bool(cc_mod.MOTOR_FIRST_KEY, True)
-  for _ in range(150):
-    assert truck.run(-0.3, [20.]) == stock.run(-0.3, [20.]) and not cc._motor_first
-  assert cc.brake_request and not lines
+  for request in (-0.3, 0.5, -0.3):   # without slowing in between: there a wrong switch comes
+    for _ in range(150):
+      assert truck.run(request, [20.]) == stock.run(request, [20.]) and not cc._motor_first and not cc._motor_first_wanted
+    assert cc.brake_request is (request < 0.)
+  assert not lines
 
 
 def test_an_openpilot_without_the_toggle_runs_the_stock_rule(monkeypatch, make, tmp_path):

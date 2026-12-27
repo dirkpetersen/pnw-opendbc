@@ -570,11 +570,12 @@ class CarController(CarControllerBase):
     brake, threshold = motor_first_brake_bit(brake_last, request, accel_pitch_compensated, regen_cap, v_ego)
     brake = brake and CC.longActive
 
-    # a switch must not change the bit or the gas in a braking: only when nothing asks for slowing, or when both rules brake with the gas off
+    # a switch must not change the bit or the gas in a braking: only when nothing asks for slowing, or when both rules brake and
+    # send the same gas (off below -0.5, no regen bias from 0 up: a long downgrade at cruise speed)
     off_why = CS.batt_limit if self._motor_first_wanted else self._motor_first_read_err   # an opt-out has no reason
     wanted = self._motor_first_wanted and not off_why
     if not CC.longActive or (request > 0. and accel_pitch_compensated > 0.) or \
-       (brake and self.brake_request and gas == CarControllerParams.INACTIVE_GAS):
+       (brake and self.brake_request and (gas == CarControllerParams.INACTIVE_GAS or request >= 0.)):
       self._motor_first = wanted
     state = "ON" if wanted else f"OFF {off_why}".strip()
     if self._motor_first == wanted and state != self._motor_first_state and self.frame - self._motor_first_state_frame >= MOTOR_FIRST_LOG_FRAMES:

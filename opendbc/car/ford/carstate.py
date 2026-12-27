@@ -123,7 +123,8 @@ class CarState(CarStateBase):
   REGEN_CAP_MAX_AGE_NS = 100_000_000  # brakelamp2pnw: 10 frames of 0x167
   REGEN_CAP_STEP = 10.0  # brakelamp2pnw: Nm per 100 Hz frame
   BATT_MAX_AGE_NS = 5_000_000_000  # brakelamplimits2pnw: 0x24C is 10 Hz and its values change slowly
-  BATT_GOOD_NS = 10_000_000_000  # after a fault: good data for so long before it counts
+  BATT_GOOD_NS = 10_000_000_000  # after a fault: good data for so long before it counts,
+  BATT_GOOD_AGE_NS = 1_000_000_000  # never older than this
   PSCM_LC_MISSING_LOG_S = 2.0  # lkafwd2pnw: startup grace before "never received" is an error
   # lkafwd2pnw: Lane_Assist_Data1 is 33 Hz. Over the panda's hand-over hold (ford.h FORD_LKA_HOLD_FRAMES: 7 camera frames,
   # first forwarded frame after about 240 ms), and with LKA_FWD_CHECK_FRAMES under the PSCM's 1 s receive timeout
@@ -171,14 +172,16 @@ class CarState(CarStateBase):
       return "battery state not received"
     soc, temp = cp.vl[msg]["BattTracSoc2_Pc_Actl"], cp.vl[msg]["BattTrac_Te_Actl"]
     bad = ""
-    if not self._age_ok(cp, msg, "BattTrac_Te_Actl", self.BATT_MAX_AGE_NS):
-      bad = "battery state older than 5 s"
+    if not self._age_ok(cp, msg, "BattTrac_Te_Actl", self.BATT_GOOD_AGE_NS if self._batt_bad else self.BATT_MAX_AGE_NS):
+      bad = self._batt_bad or "battery state older than 5 s"
     elif soc > 100. or temp > 100.:   # 163.82 = not known, 461 and 461.5 = unknown and fault; a frame of zeros is -50 C
       bad = "battery state invalid"
     if bad:
       self._batt_bad, self._batt_bad_ns = bad, cp._last_update_nanos
-    if self._batt_bad and cp._last_update_nanos - self._batt_bad_ns < self.BATT_GOOD_NS:
-      return self._batt_bad
+    if self._batt_bad:
+      if cp._last_update_nanos - self._batt_bad_ns < self.BATT_GOOD_NS:
+        return self._batt_bad
+      self._batt_bad = ""
     self._batt_high = soc > (93. if self._batt_high else 95.)
     self._batt_cold = temp < 8. or (self._batt_cold and temp <= 10.)
     return "battery over 95 %" if self._batt_high else "battery under 8 C" if self._batt_cold else ""
