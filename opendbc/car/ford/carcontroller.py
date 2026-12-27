@@ -202,7 +202,7 @@ class CarController(CarControllerBase):
     veh = PnwVehicle(CP)  # capability view — no fingerprint checks in feature code (driver directive)
     self._truck_gap = veh.truck_gap  # fordgap2pnw
     self._motor_first_capable = veh.motor_first_braking  # brakelamp2pnw
-    self._motor_first_wanted = False  # the toggle FordSmootherBrakeLights, read at 1 Hz
+    self._motor_first_wanted = False  # not DisableFordSmootherBrakeLights, read at 1 Hz; False until the first good read
     self._motor_first = False         # the rule in force: it follows the toggle when the brake bit does not change by it
     self._motor_first_gas_off = False
     self._motor_first_err_frame = -MOTOR_FIRST_LOG_FRAMES
@@ -537,17 +537,17 @@ class CarController(CarControllerBase):
       return False
 
   def _read_motor_first(self) -> None:
-    """brakelamp2pnw: toggle FordSmootherBrakeLights, opt-in. Unreadable: the last value stays (before any: OFF), logged every 10 s."""
+    """brakelamp2pnw: opt-out toggle DisableFordSmootherBrakeLights. Unreadable: the stock rule, never the new one, logged every 10 s."""
     try:
       from openpilot.common.params import Params
-      on = Params().get("FordSmootherBrakeLights")   # not get_bool: it hides a missing or empty file
-      if not isinstance(on, bool):   # None = empty or missing: manager writes the default at every start
-        raise TypeError(f"not a bool: {on!r}")
-      self._motor_first_wanted = on
+      # the bytes, not get(): that gives False = "run the rule" for a damaged file. manager writes the default at every start
+      with open(Params().get_param_path("DisableFordSmootherBrakeLights"), "rb") as f:
+        self._motor_first_wanted = {b"0": True, b"1": False}[f.read()]
     except Exception:
+      self._motor_first_wanted = False
       if self.frame - self._motor_first_err_frame >= MOTOR_FIRST_LOG_FRAMES:
         self._motor_first_err_frame = self.frame
-        carlog.exception(f"brakelamp2pnw: FordSmootherBrakeLights unreadable, it stays {'ON' if self._motor_first_wanted else 'OFF'}")
+        carlog.exception("brakelamp2pnw: DisableFordSmootherBrakeLights unreadable, the stock brake rule applies")
 
   def _motor_first_step(self, CC, CS, brake_last: bool, accel: float, accel_pitch_compensated: float, gas: float,
                         st_gas: float) -> float:

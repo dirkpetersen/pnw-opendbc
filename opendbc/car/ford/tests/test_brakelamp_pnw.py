@@ -1,4 +1,4 @@
-"""brakelamp2pnw: brake bit only when we really brake, or when the motor cannot do it (toggle FordSmootherBrakeLights, default OFF).
+"""brakelamp2pnw: brake bit only when we really brake, or when the motor cannot do it (on by default, opt-out toggle DisableFordSmootherBrakeLights).
 
 The rule and its replay: workbench drives/2026-12-26/lightning-impala-first-drive/WOBBLE_GEMINI.md, sections 5 and 5a. The Truck of
 test_hwybrake_pnw.py reads the ACCDATA bytes of the real CarController.update and offers each one to the real panda safety.
@@ -380,34 +380,43 @@ def test_missing_messages_never_make_the_car_invalid():
 
 # --- toggle and telemetry
 
-def test_toggle_read(monkeypatch, make):
+def test_toggle_read(monkeypatch, make, tmp_path):
+  """opt-out: a file with 0 runs the rule, everything else is the stock rule"""
   truck = make(on=False)
   cc = truck.ci.CC
   del cc._read_motor_first
-  store, lines = {"FordSmootherBrakeLights": True}, []
-
-  class Params:
-    def get(self, key):
-      if isinstance(store[key], Exception):
-        raise store[key]
-      return store[key]
-  monkeypatch.setitem(sys.modules, "openpilot.common.params", types.SimpleNamespace(Params=Params))
+  file, lines = tmp_path / "DisableFordSmootherBrakeLights", []
+  monkeypatch.setitem(sys.modules, "openpilot.common.params",
+                      types.SimpleNamespace(Params=lambda: SimpleNamespace(get_param_path=lambda key: str(tmp_path / key))))
   monkeypatch.setattr(cc_mod.carlog, "exception", lambda m, *a: lines.append(m))
-  truck.run(0.5, [20.] * 102)
-  assert cc._motor_first_wanted and cc._motor_first     # within 1 s, no restart
-  for bad in (None, OSError("x")):
-    store["FordSmootherBrakeLights"] = bad
+  for value, want in ((b"0", True), (b"1", False), (b"0", True)):   # within 1 s, no restart
+    file.write_bytes(value)
+    truck.run(0.5, [20.] * 102)
+    assert cc._motor_first_wanted is cc._motor_first is want and not lines
+  for bad in (None, b"", b"x", b"0\n", b"00", b"False"):
+    if bad is None:
+      file.unlink()
+    else:
+      file.write_bytes(bad)
     lines.clear()
     cc._motor_first_err_frame = -cc_mod.MOTOR_FIRST_LOG_FRAMES
     truck.run(0.5, [20.] * 300)
-    assert cc._motor_first and len(lines) == 1 and "stays ON" in lines[0]
-  store["FordSmootherBrakeLights"] = False
-  truck.run(0.5, [20.] * 102)
-  assert not cc._motor_first
-  for bad in (b"0", "0", "1", 1, None):   # only a real True turns it on
-    store["FordSmootherBrakeLights"] = bad
+    assert not cc._motor_first and len(lines) == 1 and "the stock brake rule applies" in lines[0]
+    file.write_bytes(b"0")
     truck.run(0.5, [20.] * 102)
-    assert not cc._motor_first_wanted and not cc._motor_first
+    assert cc._motor_first   # readable again
+
+
+def test_a_read_error_in_a_braking_does_not_drop_the_bit(monkeypatch, make):
+  truck = make(on=True)
+  cc = truck.ci.CC
+  assert truck.run(-0.3, [20.] * 60)[-1].brake == 0
+  assert truck.run(-1., [20.] * 60)[-1].brake == 1
+  del cc._read_motor_first
+  monkeypatch.setitem(sys.modules, "openpilot.common.params", types.SimpleNamespace(Params=lambda: 1 / 0))
+  monkeypatch.setattr(cc_mod.carlog, "exception", lambda *a: None)
+  assert all(m.brake == 1 for m in truck.run(-1., [20.] * 102)) and not cc._motor_first
+  assert truck.run(-0.3, [20.] * 60)[-1].brake == 1   # the stock rule
 
 
 def test_telemetry(make):
