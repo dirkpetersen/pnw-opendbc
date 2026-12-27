@@ -32,6 +32,7 @@ GAP_MAX_AGE_NS = 2_000_000_000
 # autostart2pnw: Steer_Assist_Data comes at 20 Hz; over 95 m are the no-data codes (102.2 up) and false objects
 LEAD_OBJECT_MAX_AGE_NS = 300_000_000
 LEAD_OBJECT_MAX_DIST = 95.
+LEAD_OBSTACLE_MAX_DIST = 14.   # m: a pedestrian, bicycle or unknown object nearer than this is an obstacle for a start
 LEAD_OBJECT_MAX_LAT = 1.5   # m: a car in front was at -0.7 to +0.2 on 2026-12-26. 25.5 = no data, 25.6 = faulty
 LEAD_OBJECT_CLASSES = (1, 2, 3, 6)   # vehicle, motorcycle, truck, unclassified vehicle: not a pedestrian, bicycle or unknown
 LEAD_OBJECT_FAULTY = 102.25   # m, raw 1023 = 102.3 m. 102.2 is "no object", which is normal
@@ -70,6 +71,7 @@ class CarState(CarStateBase):
     self._gap_bad_nanos = 0                  # last time without a valid value
     self._gap_why_logged = ""
     # autostart2pnw: m, Ford's own lead object, NaN = none. card publishes it
+    self.lead_obstacle = False   # autostart2pnw: Ford has a near object in front that is not a vehicle
     self.lead_object_dist = float("nan")
     self._lead_object_wanted = PnwVehicle(CP).auto_start
     self._lead_object_ok_ns = self._lead_object_bad_ns = 0
@@ -411,9 +413,10 @@ class CarState(CarStateBase):
       self._lead_object_lost = lost
       carlog.warning(f"autostart2pnw: Ford's lead object (0x3D7) is {'missing or faulty, no start by it' if lost else 'there again'}")
     # confidence 1 (low) must do: a car right in front never had more in the rlogs of 2026-12-26
-    is_car = ok and vl["CmbbObjConfdnc_D_Stat"] != 0 and vl["CmbbObjClass_D_Stat"] in LEAD_OBJECT_CLASSES and \
-             abs(vl["CmbbObjDistLat_L_Actl"]) <= LEAD_OBJECT_MAX_LAT
-    return float(d) if is_car and 0. < d < LEAD_OBJECT_MAX_DIST else float("nan")
+    in_front = ok and vl["CmbbObjConfdnc_D_Stat"] != 0 and abs(vl["CmbbObjDistLat_L_Actl"]) <= LEAD_OBJECT_MAX_LAT and 0. < d < LEAD_OBJECT_MAX_DIST
+    is_car = in_front and vl["CmbbObjClass_D_Stat"] in LEAD_OBJECT_CLASSES
+    self.lead_obstacle = in_front and not is_car and d <= LEAD_OBSTACLE_MAX_DIST
+    return float(d) if is_car else float("nan")
 
   def _read_gap_setting(self, cp_cam) -> int | None:
     """fordgap2pnw: 1 to 4, or None with the reason in the log (each new reason, at most one line per GAP_LOG_S).

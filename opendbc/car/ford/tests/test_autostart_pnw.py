@@ -57,6 +57,13 @@ def test_the_distance_and_the_codes_that_are_no_distance(monkeypatch):
 def test_only_a_vehicle_in_front_of_us_counts(monkeypatch):
   read = Reader(monkeypatch)
   assert [c for c in range(16) if not math.isnan(read(10., cls=c))] == [1, 2, 3, 6]
+  got = []
+  for o in [dict(cls=c) for c in range(16)] + [dict(cls=4, lat=1.6), dict(cls=4, lat=25.5), dict(cls=4, conf=0), dict(cls=4, d=14.1), dict(cls=4, d=102.2)]:
+    read(**{"d": 14.} | o)
+    got.append(read.me.lead_obstacle)
+  assert [c for c, x in enumerate(got) if x] == [0, 4, 5, *range(7, 16)], "an obstacle: near, in front and not a vehicle"
+  read(9., cls=4)
+  assert read.me.lead_obstacle and math.isnan(read(dt=400 * MS)) and not read.me.lead_obstacle, "too old"
   assert [x for x in (-25.5, -3.5, -1.6, -1.4, -.7, .2, 1.4, 1.6, 3.5, 25.5, 25.6) if not math.isnan(read(10., lat=x))] == [-1.4, -.7, .2, 1.4]
   assert read.lines == []
 
