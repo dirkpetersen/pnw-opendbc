@@ -323,12 +323,21 @@ def test_unknown_slope_or_speed_gives_the_stock_bit(make, ned, v):
   assert cc._motor_first_why == ("speed unknown" if math.isnan(v) else "slope unknown")
 
 
-def test_unknown_slope_keeps_the_creep_braking(make):
-  """through the whole controller: request 0 at walking speed is -0.6 with the creep compensation"""
+def test_an_unknown_slope_at_walking_speed_brakes_what_is_asked(make):
   truck = make()
   truck.run(1., [0.5] * 20, NAN)
-  m = truck.run(0., [0.5] * 60, NAN)[-1]
-  assert m.accel == pytest.approx(-0.6, abs=0.004) and (m.brake, m.precharge) == (1, 1)
+  m = truck.run(-0.1, [0.5] * 60, NAN)[-1]
+  assert m.accel == pytest.approx(-0.1, abs=0.004) and (m.brake, m.precharge) == (1, 1)
+
+
+@pytest.mark.parametrize("v, extra", [(3., 0.), (1., 0.), (0.3, 0.), (0.1, 0.), (0.05, 0.3), (0., 0.6)])
+def test_the_creep_braking_is_a_hold_at_rest_only(make, v, extra):
+  """creep2pnw: it was 0.6 more from 1 m/s down. Another Ford still has that."""
+  truck = make()
+  for request in (0., -0.75):
+    truck.run(1., [v] * 20)
+    assert truck.run(request, [v] * 150)[-1].accel == pytest.approx(request - extra, abs=0.01)
+  assert cc_mod.apply_creep_compensation(-0.75, v) == pytest.approx(-0.75 - (0. if v == 3. else 0.6))
 
 
 @pytest.mark.parametrize("on", [False, True])

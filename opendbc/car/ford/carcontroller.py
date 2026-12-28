@@ -68,8 +68,10 @@ def apply_ford_curvature_limits(apply_curvature, apply_curvature_last, current_c
   return apply_curvature
 
 
-def apply_creep_compensation(accel: float, v_ego: float) -> float:
-  creep_accel = np.interp(v_ego, [1., 3.], [0.6, 0.])
+def apply_creep_compensation(accel: float, v_ego: float, at_rest_only: bool = False) -> float:
+  # creep2pnw: the Lightning does what it is asked for down to 0.7 m/s, also with its own ACC, which sends no more than that. The extra
+  # braking made the last metre hard (1.4 m/s2 for a request of 0.75). It stays as a hold at rest
+  creep_accel = np.interp(v_ego, [0., 0.1] if at_rest_only else [1., 3.], [0.6, 0.])
   creep_accel = np.interp(accel, [0., 0.2], [creep_accel, 0.])
   accel -= creep_accel
   return float(accel)
@@ -1005,8 +1007,7 @@ class CarController(CarControllerBase):
       if CC.longActive:
         # Compensate for engine creep at low speed.
         # Either the ABS does not account for engine creep, or the correction is very slow
-        # TODO: verify this applies to EV/hybrid
-        accel = apply_creep_compensation(accel, CS.out.vEgo)
+        accel = apply_creep_compensation(accel, CS.out.vEgo, at_rest_only=self._motor_first_capable)
 
         # The stock system has been seen rate limiting the brake accel to 5 m/s^3,
         # however even 3.5 m/s^3 causes some overshoot with a step response.
