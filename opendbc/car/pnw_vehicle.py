@@ -90,6 +90,10 @@ class PnwVehicle:
     # gap button with openpilot longitudinal on (measured on the owner's truck only, 2026-12-25).
     self.truck_gap: bool = fp == "FORD_F_150_LIGHTNING_MK1" and self.op_long
 
+    # tesladial2pnw: carstate reads the distance dial of the cruise stalk (0x45, 1 to 7) into gap_setting. Read only. Found in the logs of
+    # this car only. Mirrors selfdrive/controls/lib/pnw_vehicle.py.
+    self.dial_gap: bool = fp == "TESLA_MODEL_S_HW3" and self.op_long
+
     # brakelamp2pnw: with openpilot longitudinal the motor slows alone while it can (opt-out toggle DisableFordSmootherBrakeLights). The limits
     # are measured on this truck only. Mirrors selfdrive/controls/lib/pnw_vehicle.py.
     self.motor_first_braking: bool = fp == "FORD_F_150_LIGHTNING_MK1" and self.op_long
