@@ -367,14 +367,17 @@ def test_with_the_stock_brake_rule_all_is_stock(make, slope):
 
 
 def stop_on(truck, slope, request, v=5.):
-  """The truck does what it is sent, and nothing but the slope moves it without gas and brake. -> messages from 0.1 m/s before the stop to 1 s after it"""
-  out, still = [], 0
-  while still < 50:
-    m = truck.run(request if v > 0.5 else max(request - 0.8 * max(0, len(out)) * 0.02, -2.), [abs(v)] * 2, pitch_of(slope))[-1]
-    v = max(v + 0.02 * (m.accel if m.brake else m.gas if m.gas > -5. else -slope), 0.)
-    if v <= 0.1:
+  """The truck does what it is sent. The brake only slows it, and without gas and brake the slope moves it, also backwards.
+  -> messages from 0.1 m/s before the stop to 1.2 s later"""
+  out = []
+  while len(out) < 60:
+    m = truck.run(request if v > 0.5 else max(request - 0.8 * len(out) * 0.02, -2.), [abs(v)] * 2, pitch_of(slope))[-1]
+    if m.brake and m.accel <= 0.:
+      v = math.copysign(max(abs(v) + 0.02 * m.accel, 0.), v)
+    else:
+      v += 0.02 * (m.gas if m.gas > -5. else -slope)
+    if out or v <= 0.1:
       out.append((v, m))
-    still += v == 0.
   return out
 
 
@@ -412,6 +415,24 @@ def test_the_hold_ends(make, how):
   else:
     assert truck.run(0.1, [0.] * 40)[-1].accel == pytest.approx(-0.2, abs=0.004)
     assert truck.run(0.1, [0.3] * 40)[-1].accel == pytest.approx(0.1, abs=0.004)
+
+
+@pytest.mark.parametrize("slope, still, then, speeds", [
+  (0.8, -0.35, 0.05, [0.] * 60),                      # Carbon A: at rest, a request that starts nothing yet
+  (1., -0.55, -0.55, [0.2, 0.8, 1.5, 2., 2.6] * 12),  # Carbon B: it rolls back
+  (0.8, -0.35, 0., [1.5] * 60)])
+def test_the_stock_brake_rule_waits_until_the_hold_is_over(make, slope, still, then, speeds):
+  """the battery gets cold or full, or the toggle is switched, in the hold"""
+  truck = make()
+  truck.run(-0.3, [5.] * 20, pitch_of(slope))
+  truck.run(still, [0.] * 60, pitch_of(slope))
+  truck.ci.CC._motor_first_wanted = False
+  sent = truck.run(then, speeds, pitch_of(slope))
+  want = then - 0.6 * (1. - max(then, 0.) / 0.2)
+  assert all((m.brake, m.precharge) == (1, 1) for m in sent) and sent[-1].accel == pytest.approx(want, abs=0.005)
+  assert all(m.accel <= want + 0.005 for m in sent) and truck.ci.CC._motor_first
+  truck.run(0.6, [0.5] * 4, pitch_of(slope))
+  assert not truck.ci.CC._motor_first, "a start: now it switches"
 
 
 def test_a_slope_near_the_limit_does_not_switch_it_to_and_fro(make):
