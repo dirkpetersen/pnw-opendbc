@@ -37,9 +37,13 @@ def frame(raw: int) -> bytes:
 
 
 class Car:
-  def __init__(self, platform=CAR.TESLA_MODEL_S_HW3, alpha_long=False):
+  def __init__(self, platform=CAR.TESLA_MODEL_S_HW3, op_long=True, dial=None):
     CI = interfaces[platform]
-    self.CI = CI(CI.get_params(platform, gen_empty_fingerprint(), [], alpha_long, False, False))
+    CP = CI.get_params(platform, gen_empty_fingerprint(), [], False, False, False)
+    CP.openpilotLongitudinalControl = op_long
+    self.CI = CI(CP)
+    if dial is not None:       # before the first update, which registers the messages
+      self.CI.CS.pnw.dial_gap = dial
     self.t = 0
     self.CI.update([(0, [])])
 
@@ -68,6 +72,7 @@ def test_a_frame_that_never_came_is_not_position_1(logs):
   car = Car()
   assert car.run(30.0) is None
   assert len(logs) == 1 and "never received" in logs[0]
+  assert Car().run(9.0) is None and len(logs) == 1           # not in the first 10 s: a normal start
 
 
 def test_an_old_frame_is_no_setting(logs):
@@ -75,16 +80,18 @@ def test_an_old_frame_is_no_setting(logs):
   assert car.run(20.0, frame(200)) == 7       # the last frame is 0.09 s old
   assert car.run(0.9) == 7 and car.run(0.02) is None
   assert car.run(60.0) is None and len(logs) == 1 and "older than 1 s" in logs[0]
-  assert car.run(0.1, frame(100)) == 4        # at once
-  car.run(20.0)
-  assert len(logs) == 2                       # the next loss is logged again
+  assert car.run(9.0, frame(100)) == 4 and len(logs) == 1      # used at once, but "valid again" waits for 10 s without a fault
+  assert car.run(2.0, frame(100)) == 4 and len(logs) == 2 and "valid again: position 4" in logs[1]
+  car.run(5.0)
+  assert len(logs) == 3 and "older than 1 s" in logs[2]        # the next loss is logged again
 
 
 @pytest.mark.parametrize("raw", [255, 1, 99, 201])
 def test_a_value_that_is_not_listed_is_no_setting(raw, logs):
   car = Car()
-  assert car.run(20.0, frame(0)) == 1
-  assert car.run(30.0, frame(raw)) is None and len(logs) == 1 and f"value {raw}" in logs[0]
+  assert car.run(1.0, frame(0)) == 1
+  assert car.run(1.0, frame(raw)) is None and len(logs) == 1 and f"value {raw}" in logs[0]    # also in the first 10 s
+  assert car.run(30.0, frame(raw)) is None and len(logs) == 1
 
 
 def test_a_flapping_value_is_logged_at_most_once_per_10_s(logs):
@@ -92,7 +99,8 @@ def test_a_flapping_value_is_logged_at_most_once_per_10_s(logs):
   for _ in range(30):
     car.run(0.5, frame(0))
     car.run(0.5, frame(255))
-  assert 1 <= len(logs) <= 3
+    car.run(0.5, frame(99))
+  assert 3 <= len(logs) <= 5 and not any("valid again" in x for x in logs)
 
 
 def test_only_0x45_on_bus_1():
@@ -100,25 +108,29 @@ def test_only_0x45_on_bus_1():
   assert Car().run(5.0, frame(0), address=0x238) is None
 
 
-def test_the_dial_does_not_change_can_valid():
+def test_the_dial_does_not_change_can_valid(logs):
   """The stalk buttons read 0x45 already, so the parser watches it as before: the same messages and the same canValid, with and without."""
-  def states(dial):
-    car = Car()
-    car.CI.CS.pnw.dial_gap = dial
+  def states(dial, watched=None):
+    car = Car(dial=dial)
     parser, out = car.CI.can_parsers["chassis"], []
-    for dat in (None, frame(33), None, frame(255), frame(0)):
-      for _ in range(150):
-        car.run(0.01, dat)
+    watched = watched or {a: bytes(s.size) for a, s in parser.message_states.items()}
+    for dat in (frame(33), None, frame(255)):     # all is there, 0x45 is missing, 0x45 has no value
+      for i in range(300):
+        car.t += DT
+        frames = watched | {0x45: dat} if i % 10 == 0 else {}
+        car.CI.update([(car.t, [CanData(a, d, 1) for a, d in frames.items() if d is not None])])
         out.append(parser.can_valid)
-    return out, {a: (s.ignore_alive, s.frequency, s.timeout_threshold) for a, s in parser.message_states.items()}
-  assert states(True) == states(False)
+    return watched, out, {a: (s.ignore_alive, s.frequency, s.timeout_threshold) for a, s in parser.message_states.items()}
+  watched, valid, messages = states(False)
+  assert [valid[299], valid[599], valid[899]] == [True, False, True]   # a missing 0x45 is a CAN error of before
+  assert states(True, watched) == (watched, valid, messages)
 
 
 def test_only_the_tesla_hw3_with_openpilot_longitudinal():
   car = Car()
-  assert PnwVehicle(car.CI.CP).dial_gap and not PnwVehicle(car.CI.CP).truck_gap
-  car.CI.CP.openpilotLongitudinalControl = False
-  assert not PnwVehicle(car.CI.CP).dial_gap
+  assert car.CI.CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 and car.CI.CS.pnw.dial_gap and not PnwVehicle(car.CI.CP).truck_gap
+  car = Car(op_long=False)
+  assert not car.CI.CS.pnw.dial_gap and car.run(5.0, frame(33)) is None
   for platform in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_S_HW2, CAR.TESLA_MODEL_X_HW1, CAR.TESLA_MODEL_X_HW2):
     other = Car(platform)
     assert not PnwVehicle(other.CI.CP).dial_gap and other.run(5.0, frame(33), bus=other.CI.can_parsers["chassis"].bus) is None
