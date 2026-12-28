@@ -83,6 +83,12 @@ def stalk_button_code(raw: int) -> int:
   return raw if raw in STALK_BUTTONS else 0
 
 
+# tesladial2pnw: the distance dial of the stalk, DTR_Dist_Rq -> position. 255 = no value (~/gh/comma/docs/STALK.md)
+DIAL_POSITIONS = {0: 1, 33: 2, 66: 3, 100: 4, 133: 5, 166: 6, 200: 7}
+DIAL_MAX_AGE_NS = 1_000_000_000   # the frame comes at 10 Hz
+DIAL_LOG_NS = 10_000_000_000      # at most one fault line in this time, and none in the first of it
+
+
 # teslastalk2pnw: the EPS refusal detector (Fable finding 2, CLAUDE.md Rule 2).
 #
 # Steering-only (MADS lateral through a brake) commands angle while DI_cruiseState is STANDBY. Whether the EPS
@@ -170,6 +176,9 @@ class CarState(CarStateBase):
     self.hands_on_level = 0
     self.eac_idle_cnt = 0        # steerdebounce2pnw: leaky counter for UNCODED inhibits only
     self.pnw = PnwVehicle(CP)    # teslastalk2pnw: capability view (no fingerprint checks in the feature code)
+    self.gap_setting: int | None = None   # tesladial2pnw: 1 to 7, None = no valid value. card publishes it
+    self._dial_why = ""          # tesladial2pnw: the fault that is in the log
+    self._dial_log_ns = 0
     self.stalk_prev = 0          # teslastalk2pnw: previous FWD/RWD/0 stalk code
     self.eps_refusal_cnt = 0     # teslastalk2pnw: consecutive lateral-only-commanded && !EAC_ACTIVE frames
     self.eps_refused = False     # teslastalk2pnw: the detector's verdict (card.py logs it)
@@ -453,7 +462,7 @@ class CarState(CarStateBase):
     # Stock Autosteer should be off (includes FSD)
     # ret.invalidLkasSetting = cp_ap_party.vl["DAS_settings"]["DAS_autosteerEnabled"] != 0
 
-    # Buttons # ToDo: add Gap adjust button
+    # Buttons
     # teslastalk2pnw: the speed-control stalk. FWD (push) -> mainCruise, RWD (pull) -> resumeCruise; see the
     # STALK_* notes above for what the logs prove. selfdrived turns a mainCruise press while steering-only into
     # "everything off"; a resumeCruise press cancels a pending off-request (the pull re-engages).
@@ -465,6 +474,9 @@ class CarState(CarStateBase):
       ret.buttonEvents = create_button_events(stalk, self.stalk_prev, STALK_BUTTONS)
       self.stalk_prev = stalk
 
+    if self.pnw.dial_gap:
+      self.gap_setting = self._read_dial(cp_chassis)
+
     # Messages needed by carcontroller
     self.das_control = copy.copy(cp_ap_pt.vl["DAS_control"])
 
@@ -472,6 +484,18 @@ class CarState(CarStateBase):
       self.batt.update(cp_pt)   # chargelog2pnw: telemetry only, never raises
 
     return ret
+
+  def _read_dial(self, cp) -> int | None:
+    """tesladial2pnw: 1 to 7, or None with the reason in the log. The age counts: a frame that never came reads 0 = position 1."""
+    raw, ts, now = int(cp.vl["STW_ACTN_RQ"]["DTR_Dist_Rq"]), cp.ts_nanos["STW_ACTN_RQ"]["DTR_Dist_Rq"], cp._last_update_nanos
+    why = "never received" if ts == 0 else "older than 1 s" if now - ts > DIAL_MAX_AGE_NS else "" if raw in DIAL_POSITIONS else f"value {raw}"
+    self._dial_log_ns = self._dial_log_ns or now
+    if not why:
+      self._dial_why = ""
+    elif why != self._dial_why and now - self._dial_log_ns >= DIAL_LOG_NS:
+      self._dial_why, self._dial_log_ns = why, now
+      carlog.warning(f"tesladial2pnw: DTR_Dist_Rq (0x45) {why}: no distance setting from the car")
+    return None if why else DIAL_POSITIONS[raw]
 
   @staticmethod
   def get_can_parsers(CP):
