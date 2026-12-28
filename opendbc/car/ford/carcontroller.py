@@ -150,8 +150,6 @@ def motor_first_brake_bit(brake: bool, request: float, accel_pitch_compensated: 
   return brake, threshold
 
 
-CREEP_MAX_UPHILL = 0.5  # m/s2, 5 %. creep2pnw: steeper, or with an unknown slope, the creep braking is the stock one
-
 MOTOR_FIRST_KEY = "DisableFordSmootherBrakeLights"  # brakelamp2pnw: the opt-out toggle
 MOTOR_FIRST_LOG_FRAMES = int(10. / DT_CTRL)  # brakelamp2pnw: at most one line per 10 s about a fault
 
@@ -217,8 +215,6 @@ class CarController(CarControllerBase):
     self._motor_first_state = "OFF"   # the last logged state of the rule; first line after 10 s, when all messages had time to come
     self._motor_first_state_frame = 0
     self._motor_first_tele: dict = {}
-    self._creep_free = False          # creep2pnw: no creep braking while the truck rolls, in this stop
-    self._rest_hold = False           # creep2pnw: the truck came to rest and nothing asked for a start since
     self._truck_bars_last = None     # the camera's (gap, bars) of the last frame
     self._gap_published = None       # the last gap setting given to FordLatStatus
 
@@ -563,19 +559,6 @@ class CarController(CarControllerBase):
         self._motor_first_err_frame = self.frame
         carlog.exception("brakelamp2pnw: DisableFordSmootherBrakeLights unreadable, the stock brake rule applies")
 
-  def _creep_step(self, accel: float, v_ego: float, slope: float) -> float:
-    """creep2pnw: with the smoother brake lights rule in force the truck does what it is asked for down to 0.7 m/s, and with Ford's own ACC it gets
-    no more than that. The extra creep braking made the last metre hard (1.4 m/s2 for a request of 0.75). So it is only a hold at rest then.
-    slope: m/s2, uphill is positive, NaN = unknown."""
-    # it begins with openpilot off or where the creep braking is 0 anyway, and ends at once: a slope near the limit does not switch it to and fro
-    self._creep_free = self._motor_first and slope < CREEP_MAX_UPHILL and (self._creep_free or v_ego > 3.)
-    # not by the speed alone: it has no sign, so a truck that rolls back would lose its braking
-    if not self._motor_first or accel >= 0.2 or (accel > 0. and v_ego > 0.1):
-      self._rest_hold = False
-    elif accel <= 0. and v_ego <= 0.1:
-      self._rest_hold = True
-    return apply_creep_compensation(accel, 0. if self._rest_hold else 3. if self._creep_free else v_ego)
-
   def _motor_first_step(self, CC, CS, brake_last: bool, accel: float, accel_pitch_compensated: float, gas: float,
                         st_gas: float) -> float:
     """brakelamp2pnw: sets self.brake_request (it holds the stock rule's bit) and returns the gas to send. Toggle OFF: changes neither."""
@@ -585,15 +568,14 @@ class CarController(CarControllerBase):
     if not math.isfinite(v_ego):
       v_ego, why = 0., "speed unknown"
     brake, threshold = motor_first_brake_bit(brake_last, request, accel_pitch_compensated, regen_cap, v_ego)
-    brake = (brake or self._rest_hold) and CC.longActive   # at rest always, also uphill where the slope hides the request
+    brake = brake and CC.longActive
 
     # a switch must not change the bit or the gas in a braking: only when nothing asks for slowing, or when both rules brake and
-    # send the same gas (off below -0.5, no regen bias from 0 up: a long downgrade at cruise speed). Never in the hold at rest: only this rule has it
+    # send the same gas (off below -0.5, no regen bias from 0 up: a long downgrade at cruise speed)
     off_why = CS.batt_limit if self._motor_first_wanted else self._motor_first_read_err   # an opt-out has no reason
     wanted = self._motor_first_wanted and not off_why
-    if not CC.longActive or not self._rest_hold and (
-       (request > 0. and accel_pitch_compensated > 0.) or
-       (brake and self.brake_request and (gas == CarControllerParams.INACTIVE_GAS or request >= 0.))):
+    if not CC.longActive or (request > 0. and accel_pitch_compensated > 0.) or \
+       (brake and self.brake_request and (gas == CarControllerParams.INACTIVE_GAS or request >= 0.)):
       self._motor_first = wanted
     state = "ON" if wanted else f"OFF {off_why}".strip()
     if self._motor_first == wanted and state != self._motor_first_state and self.frame - self._motor_first_state_frame >= MOTOR_FIRST_LOG_FRAMES:
@@ -1020,22 +1002,15 @@ class CarController(CarControllerBase):
       accel = actuators.accel
       gas = accel
 
-      # PCM applies pitch compensation to gas/accel, but we need to compensate for the brake/pre-charge bits
-      accel_due_to_pitch = 0.0
-      if len(CC.orientationNED) == 3:
-        accel_due_to_pitch = math.sin(CC.orientationNED[1]) * ACCELERATION_DUE_TO_GRAVITY
-
       if CC.longActive:
         # Compensate for engine creep at low speed.
         # Either the ABS does not account for engine creep, or the correction is very slow
         # TODO: verify this applies to EV/hybrid
-        accel = self._creep_step(accel, CS.out.vEgo, accel_due_to_pitch if len(CC.orientationNED) == 3 else math.nan)
+        accel = apply_creep_compensation(accel, CS.out.vEgo)
 
         # The stock system has been seen rate limiting the brake accel to 5 m/s^3,
         # however even 3.5 m/s^3 causes some overshoot with a step response.
         accel = max(accel, self.accel - (3.5 * CarControllerParams.ACC_CONTROL_STEP * DT_CTRL))
-      else:
-        self._creep_free, self._rest_hold = True, False
 
       accel = float(np.clip(accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
       gas = float(np.clip(gas, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
@@ -1043,6 +1018,11 @@ class CarController(CarControllerBase):
       # Both gas and accel are in m/s^2, accel is used solely for braking
       if not CC.longActive or gas < CarControllerParams.MIN_GAS:
         gas = CarControllerParams.INACTIVE_GAS
+
+      # PCM applies pitch compensation to gas/accel, but we need to compensate for the brake/pre-charge bits
+      accel_due_to_pitch = 0.0
+      if len(CC.orientationNED) == 3:
+        accel_due_to_pitch = math.sin(CC.orientationNED[1]) * ACCELERATION_DUE_TO_GRAVITY
 
       accel_pitch_compensated = accel + accel_due_to_pitch
       brake_last = self.brake_request

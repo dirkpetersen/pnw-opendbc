@@ -45,14 +45,6 @@ def make(monkeypatch):
   return _make
 
 
-def stock_truck(make):
-  """the controller of every other car"""
-  truck = make(on=False)
-  truck.ci.CC._motor_first_capable = False
-  truck.ci.CC._creep_step = lambda accel, v_ego, slope: cc_mod.apply_creep_compensation(accel, v_ego)
-  return truck
-
-
 def road(seed, n=1500):
   """random requests (each held 0.1 to 0.6 s), speeds and slopes"""
   rng = np.random.default_rng(seed)
@@ -191,7 +183,8 @@ def test_no_brake_bit_and_no_gas_while_openpilot_does_not_drive_the_pedals(make)
 
 @pytest.mark.parametrize("seed", range(3))
 def test_toggle_off_is_the_stock_controller(make, seed):
-  off, stock = make(on=False), stock_truck(make)
+  off, stock = make(on=False), make(on=True)
+  stock.ci.CC._motor_first_capable = False   # the controller of every other car
   for args in road(seed):
     assert off.run(*args) == stock.run(*args)
   assert not off.ci.CC._motor_first
@@ -336,110 +329,6 @@ def test_unknown_slope_keeps_the_creep_braking(make):
   truck.run(1., [0.5] * 20, NAN)
   m = truck.run(0., [0.5] * 60, NAN)[-1]
   assert m.accel == pytest.approx(-0.6, abs=0.004) and (m.brake, m.precharge) == (1, 1)
-
-
-# --- creep2pnw: the extra creep braking (up to 0.6 under 3 m/s) is only a hold at rest
-
-@pytest.mark.parametrize("v, extra", [(3., 0.), (1., 0.), (0.3, 0.), (0.11, 0.), (0.09, 0.6), (0., 0.6)])
-def test_the_creep_braking_is_a_hold_at_rest_only(make, v, extra):
-  for request in (0., -0.75):
-    for rolls in (5., 1.):   # 1.: it starts again without having been fast
-      truck = make()
-      truck.run(-0.3, [5.] * 20)
-      truck.run(1., [rolls] * 20)
-      assert truck.run(request, [v] * 150)[-1].accel == pytest.approx(request - extra, abs=0.01)
-
-
-SLOPES = [-1.17, -0.49, 0., 0.48, 0.83, 1.07, 1.17, 1.28, 1.47]   # m/s2: 12 and 5 % down, 0, 4.9, 8.5, 11, 12, 13 and 15 % up
-
-
-@pytest.mark.parametrize("slope", SLOPES + [NAN])
-def test_with_the_stock_brake_rule_all_is_stock(make, slope):
-  """battery cold or full, or the toggle off, from 5 m/s to rest, in a roll back and at the start"""
-  off, stock = make(on=False), stock_truck(make)
-  for v in (5., 3., 2., 1., 0.8, 0.3, 0.15, 0.1, 0.05, 0., 0.05, 0.15, 0.3, 0., 1.):
-    for request in (-0.75, -0.52, -0.25, 0., 0.1, 0.5):
-      sent = off.run(request, [v] * 20, pitch_of(slope))
-      assert sent == stock.run(request, [v] * 20, pitch_of(slope))
-  assert sent[-1].accel == pytest.approx(0.5, abs=0.004)
-  for v in (0., 0.3, 1., 2., 2.9):   # rolls back
-    assert off.run(-0.5, [v] * 20, pitch_of(slope)) == stock.run(-0.5, [v] * 20, pitch_of(slope))
-
-
-def stop_on(truck, slope, request, v=5.):
-  """The truck does what it is sent. The brake only slows it, and without gas and brake the slope moves it, also backwards.
-  -> messages from 0.1 m/s before the stop to 1.2 s later"""
-  out = []
-  while len(out) < 60:
-    m = truck.run(request if v > 0.5 else max(request - 0.8 * len(out) * 0.02, -2.), [abs(v)] * 2, pitch_of(slope))[-1]
-    if m.brake and m.accel <= 0.:
-      v = math.copysign(max(abs(v) + 0.02 * m.accel, 0.), v)
-    else:
-      v += 0.02 * (m.gas if m.gas > -5. else -slope)
-    if out or v <= 0.1:
-      out.append((v, m))
-  return out
-
-
-@pytest.mark.parametrize("request_accel", [-0.25, -0.4, -0.52, -0.75])
-@pytest.mark.parametrize("slope", SLOPES)
-def test_the_truck_comes_to_rest_with_the_brake_on(make, slope, request_accel):
-  out = stop_on(make(), slope, request_accel)
-  assert [v for v, _ in out][-50:] == [0.] * 50
-  assert all((m.brake, m.precharge) == (1, 1) for _, m in out[1:]) and any(v > 0. for v, _ in out[:2]), "on before it stands"
-
-
-@pytest.mark.parametrize("slope", SLOPES)
-def test_a_roll_back_keeps_the_hold_until_a_start(make, slope):
-  """the speed has no sign: 0.3 m/s backwards reads as 0.3"""
-  truck = make()
-  truck.run(-0.3, [5.] * 20, pitch_of(slope))
-  truck.run(-0.5, [0.05] * 60, pitch_of(slope))
-  for v in (0.1, 0.15, 0.3, 1., 2.5):
-    m = truck.run(-0.5, [v] * 20, pitch_of(slope))
-    assert all(x.accel == pytest.approx(-1.1, abs=0.004) and (x.brake, x.precharge) == (1, 1) for x in m)
-  assert truck.run(0.6, [0.] * 2, pitch_of(slope))[-1].accel == pytest.approx(0.6, abs=0.004), "a start is not held back"
-  assert truck.run(-0.1, [0.3] * 40, pitch_of(slope))[-1].accel == pytest.approx(-0.1 if slope < 0.5 else -0.7, abs=0.004), "nothing is left of the hold"
-
-
-@pytest.mark.parametrize("how", ["a small request when it rolls", "openpilot off"])
-def test_the_hold_ends(make, how):
-  truck = make()
-  truck.run(-0.3, [5.] * 20)
-  assert truck.run(-0.5, [0.] * 60)[-1].accel == pytest.approx(-1.1, abs=0.004)
-  if how == "openpilot off":
-    off = structs.CarControl(orientationNED=[0., 0., 0.]).as_reader()
-    for i in range(4):
-      truck.ci.apply(off, int(truck.t * 1e9) + i)
-    assert truck.run(-0.1, [0.3] * 40)[-1].accel == pytest.approx(-0.1, abs=0.004)
-  else:
-    assert truck.run(0.1, [0.] * 40)[-1].accel == pytest.approx(-0.2, abs=0.004)
-    assert truck.run(0.1, [0.3] * 40)[-1].accel == pytest.approx(0.1, abs=0.004)
-
-
-@pytest.mark.parametrize("slope, still, then, speeds", [
-  (0.8, -0.35, 0.05, [0.] * 60),                      # Carbon A: at rest, a request that starts nothing yet
-  (1., -0.55, -0.55, [0.2, 0.8, 1.5, 2., 2.6] * 12),  # Carbon B: it rolls back
-  (0.8, -0.35, 0., [1.5] * 60)])
-def test_the_stock_brake_rule_waits_until_the_hold_is_over(make, slope, still, then, speeds):
-  """the battery gets cold or full, or the toggle is switched, in the hold"""
-  truck = make()
-  truck.run(-0.3, [5.] * 20, pitch_of(slope))
-  truck.run(still, [0.] * 60, pitch_of(slope))
-  truck.ci.CC._motor_first_wanted = False
-  sent = truck.run(then, speeds, pitch_of(slope))
-  want = then - 0.6 * (1. - max(then, 0.) / 0.2)
-  assert all((m.brake, m.precharge) == (1, 1) for m in sent) and sent[-1].accel == pytest.approx(want, abs=0.005)
-  assert all(m.accel <= want + 0.005 for m in sent) and truck.ci.CC._motor_first
-  truck.run(0.6, [0.5] * 4, pitch_of(slope))
-  assert not truck.ci.CC._motor_first, "a start: now it switches"
-
-
-def test_a_slope_near_the_limit_does_not_switch_it_to_and_fro(make):
-  truck = make()
-  truck.run(-0.3, [5.] * 20)
-  sent = [truck.run(-0.3, [0.8] * 40, pitch_of(s))[-1].accel for s in (0.4, 0.6, 0.4, 0.6, 0.4)]
-  assert sent == pytest.approx([-0.3] + [-0.9] * 4, abs=0.004)
 
 
 @pytest.mark.parametrize("on", [False, True])
