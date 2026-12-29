@@ -215,6 +215,11 @@ class CarState(CarStateBase):
     else:
       ret.seatbeltUnlatched = cp_chassis.vl["SDM1"]["SDM_bcklDrivStatus"] != 1
 
+    # Blindspot
+    if self.CP.carFingerprint == CAR.TESLA_MODEL_S_HW1:
+      ret.leftBlindspot = cp_ap_party.vl["AutopilotStatus"]["DAS_blindSpotRearLeft"] in (1, 2)  # WARNING_LEVEL_1, WARNING_LEVEL_2
+      ret.rightBlindspot = cp_ap_party.vl["AutopilotStatus"]["DAS_blindSpotRearRight"] in (1, 2)
+
     # AEB
     ret.stockAeb = cp_ap_pt.vl["DAS_control"]["DAS_aebEvent"] == 1
 
