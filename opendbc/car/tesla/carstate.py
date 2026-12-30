@@ -227,7 +227,9 @@ class CarState(CarStateBase):
     ret.stockLkas = cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"] == 2  # LANE_KEEP_ASSIST
 
     # Stock Autosteer should be off (includes FSD)
-    # ret.invalidLkasSetting = cp_ap_party.vl["DAS_settings"]["DAS_autosteerEnabled"] != 0
+    # TODO: find for HW1 and HW2 vehicles
+    if self.CP.carFingerprint == CAR.TESLA_MODEL_S_HW3:
+      ret.invalidLkasSetting = cp_chassis.vl["MCU_chassisControl"]["MCU_latControlEnable"] != 0
 
     # Buttons # ToDo: add Gap adjust button
 

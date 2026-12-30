@@ -1,12 +1,13 @@
 import re
 import unittest
 
-from opendbc.car import gen_empty_fingerprint
+from opendbc.can import CANPacker
+from opendbc.car import Bus, gen_empty_fingerprint
 from opendbc.car.structs import CarParams
 from opendbc.car.tesla.interface import CarInterface
 from opendbc.car.tesla.fingerprints import FW_VERSIONS
 from opendbc.car.tesla.radar_interface import RADAR_START_ADDR
-from opendbc.car.tesla.values import CAR
+from opendbc.car.tesla.values import CANBUS, CAR, DBC
 
 Ecu = CarParams.Ecu
 
@@ -86,3 +87,41 @@ class TestTeslaFingerprint(unittest.TestCase):
         fingerprint[1][RADAR_START_ADDR] = 8
       CP = CarInterface.get_params(CAR.TESLA_MODEL_X, fingerprint, [], False, False, False)
       assert CP.radarUnavailable  # Always unavailable since no radar DBC
+
+
+class TestTeslaLegacyAutosteer(unittest.TestCase):
+  def setUp(self):
+    # CarState changes the bus numbers for each legacy platform
+    for bus in ("powertrain", "chassis", "radar", "autopilot_powertrain"):
+      self.addCleanup(setattr, CANBUS, bus, getattr(CANBUS, bus))
+
+  def _update(self, car, lat_control_enable, frames=20, send_frames=20):
+    CI = CarInterface(CarInterface.get_params(car, gen_empty_fingerprint(), [], False, False, False))
+    cp = CI.can_parsers[Bus.chassis]
+    packer = CANPacker(DBC[car][Bus.chassis])
+    CI.update([(0, [])])  # the first update adds the messages to the parsers
+    for i in range(1, frames + 1):
+      msgs = []
+      if i <= send_frames:
+        msgs.append(packer.make_can_msg("MCU_chassisControl", cp.bus, {"MCU_latControlEnable": lat_control_enable}))
+      CS = CI.update([(int(i * 0.4e9), msgs)])  # approximately 2.5 Hz
+    return CS, cp
+
+  def test_hw3(self):
+    for lat_control_enable, invalid in ((0, False), (1, True)):
+      with self.subTest(lat_control_enable=lat_control_enable):
+        CS, _ = self._update(CAR.TESLA_MODEL_S_HW3, lat_control_enable)
+        assert CS.invalidLkasSetting == invalid
+
+  def test_hw3_missing_message(self):
+    # A missing message reads 0, thus the parser must monitor it for canValid
+    for send_frames, valid in ((20, True), (0, False), (5, False)):
+      with self.subTest(send_frames=send_frames):
+        _, cp = self._update(CAR.TESLA_MODEL_S_HW3, 0, send_frames=send_frames)
+        assert cp.message_states[0x218].valid(cp._last_update_nanos, False) == valid
+
+  def test_other_legacy(self):
+    for car in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_S_HW2, CAR.TESLA_MODEL_X_HW1, CAR.TESLA_MODEL_X_HW2):
+      with self.subTest(car=car):
+        CS, _ = self._update(car, 1)
+        assert not CS.invalidLkasSetting
