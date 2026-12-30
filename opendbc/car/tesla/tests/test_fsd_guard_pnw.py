@@ -1,13 +1,14 @@
 """fsdguard2pnw: CarState.tesla_autopilot on the Raven (TESLA_MODEL_S_HW3), through the real DBC, CANParser and
-Tesla CarInterface.update -- the path card runs. 0x399 AutopilotStatus on the chassis bus, stock 0x488
-DAS_steeringControl on the autopilot-party bus."""
+Tesla CarInterface.update -- the path card runs. 0x218 MCU_latControlEnable (the setting on the car's screen) on the chassis bus,
+stock 0x488 DAS_steeringControl on the autopilot-party bus."""
 import pytest
 
 from opendbc.can import CANPacker
 from opendbc.car import gen_empty_fingerprint
 from opendbc.car.can_definitions import CanData
 from opendbc.car.car_helpers import interfaces
-from opendbc.car.tesla.carstate import tesla_autopilot_state
+from opendbc.car.tesla import carstate
+from opendbc.car.tesla.carstate import LAT_ENABLE_MAX_AGE_NS, tesla_autopilot_state
 from opendbc.car.tesla.values import CANBUS, CAR
 
 DT = 10_000_000   # 100 Hz
@@ -19,6 +20,11 @@ def canbus(monkeypatch):
     monkeypatch.setattr(CANBUS, k, getattr(CANBUS, k))
 
 
+# frames of the owner's car, parked, 2026-12-30: "Traffic-Aware Cruise" and then "Autosteer" chosen on its screen
+CRUISE_ONLY = bytes.fromhex("c044513c00cf8131")
+AUTOSTEER = bytes.fromhex("c045513c00cf6112")
+
+
 class Car:
   def __init__(self, platform=CAR.TESLA_MODEL_S_HW3):
     CarInterface = interfaces[platform]
@@ -28,66 +34,94 @@ class Car:
     self.cnt = 0
     self.cs = self.CI.update([(self.t, [])])
 
-  def tick(self, status=None, steer_type=None):
-    """One 10 ms step. None = that frame is not sent this step."""
+  def tick(self, setting=None, steer_type=None, status=None):
+    """One 10 ms step. None = that frame is not sent this step. The setting comes every 0.5 s, as in the car."""
     self.t += DT
     frames = []
+    if setting is not None and self.cnt % 50 == 0:
+      frames.append(CanData(0x218, setting, self.CI.can_parsers["chassis"].bus))
     if status is not None:
-      frames.append(CanData(0x399, bytes([status & 0xF]) + bytes(7), self.CI.can_parsers["chassis"].bus))
+      frames.append(CanData(0x399, bytes([status]) + bytes(7), self.CI.can_parsers["chassis"].bus))
     if steer_type is not None:
       _, dat, _ = self.packer.make_can_msg("DAS_steeringControl", 0, {
         "DAS_steeringControlType": steer_type, "DAS_steeringControlCounter": self.cnt % 16})
       frames.append(CanData(0x488, dat, self.CI.can_parsers["ap_party"].bus))   # the packer fills the checksum
-      self.cnt += 1
+    self.cnt += 1
     self.cs = self.CI.update([(self.t, frames)])
     return self.CI.CS.tesla_autopilot
 
-  def run(self, status, steer_type, steps=200):
-    for _ in range(steps):
-      out = self.tick(status, steer_type)
-    return out
+  def run(self, setting, steer_type, status=None, steps=200):
+    return [self.tick(setting, steer_type, status) for _ in range(steps)][-1]
 
 
-@pytest.mark.parametrize("status, steer_type, expected", [
-  (1, 0, "taccOnly"),
-  (0, 0, "selected"),
-  (2, 0, "selected"),
-  (3, 0, "stockSteering"),
-  (6, 0, "stockSteering"),       # ACTIVE_6_UNKNOWN: seen while stock steered
-  (15, 0, "stockSteering"),      # not in the DBC at all
-  (1, 1, "stockSteering"),       # stock ANGLE_CONTROL while the status still says 1
-  (2, 1, "stockSteering"),
-  (1, 2, "stockSteering"),
-  (1, 3, "stockSteering"),
+@pytest.fixture
+def log(monkeypatch):
+  lines = []
+  monkeypatch.setattr(carstate.carlog, "warning", lambda m, *a: lines.append(m) if "fsdguard2pnw" in m else None)
+  return lines
+
+
+@pytest.mark.parametrize("lat_enable, steer_type, expected", [
+  (0, 0, "taccOnly"),
+  (1, 0, "selected"),
+  (2, 0, "missing"),            # never seen
+  (3, 0, "missing"),
+  (0, 1, "stockSteering"),      # stock ANGLE_CONTROL
+  (1, 1, "stockSteering"),
+  (0, 2, "stockSteering"),      # lane keep assist
+  (None, 1, "stockSteering"),   # the warning does not need the setting
+  (None, 0, "missing"),
+  (0, None, "missing"),
+  (1, None, "selected"),
+  (None, None, "missing"),
 ])
-def test_pure_rule(status, steer_type, expected):
-  assert tesla_autopilot_state(status, steer_type, True) == expected
+def test_pure_rule(lat_enable, steer_type, expected):
+  assert tesla_autopilot_state(lat_enable, steer_type) == expected
 
 
-@pytest.mark.parametrize("status, steer_type", [(1, 0), (6, 1), (2, 0)])
-def test_not_fresh_is_missing_whatever_the_values(status, steer_type):
-  assert tesla_autopilot_state(status, steer_type, False) == "missing"
-
-
-@pytest.mark.parametrize("status, steer_type, expected", [
-  (1, 0, "taccOnly"), (2, 0, "selected"), (0, 0, "selected"), (6, 1, "stockSteering"), (1, 1, "stockSteering"),
+@pytest.mark.parametrize("status", [0, 1, 2, 6])
+@pytest.mark.parametrize("setting, steer_type, expected", [
+  (CRUISE_ONLY, 0, "taccOnly"), (AUTOSTEER, 0, "selected"), (CRUISE_ONLY, 1, "stockSteering"), (AUTOSTEER, 1, "stockSteering"),
 ])
-def test_through_the_real_parser(canbus, status, steer_type, expected):
-  assert Car().run(status, steer_type) == expected
+def test_the_setting_decides_and_not_the_status_of_0x399(canbus, status, setting, steer_type, expected):
+  """2026-11-24: status 1 with FSD selected, and openpilot started against it"""
+  assert Car().run(setting, steer_type, status) == expected
+
+
+def test_a_change_of_the_setting_counts_at_its_next_frame(canbus):
+  car = Car()
+  for setting, expected in ((CRUISE_ONLY, "taccOnly"), (AUTOSTEER, "selected"), (CRUISE_ONLY, "taccOnly")):
+    assert car.run(setting, 0, steps=50) == expected
 
 
 def test_before_any_frame_it_is_missing(canbus):
-  car = Car()
-  assert car.tick() == "missing"
+  assert Car().tick() == "missing"
+  assert Car().run(None, 0, steps=100) == "missing", "a setting that never came reads 0, which is not cruise only"
 
 
-@pytest.mark.parametrize("drop", ["status", "steer"])
-def test_a_frame_that_stops_goes_missing(canbus, drop):
+def test_no_setting_is_missing_logged_once_and_never_a_can_error(canbus, log):
   car = Car()
-  assert car.run(1, 0) == "taccOnly"
-  # 0x488 learns ~100 Hz here (timeout 0.1 s); 0x399 learns ~100 Hz too. 3 s of silence is past either timeout.
-  kwargs = {"status": None if drop == "status" else 1, "steer_type": None if drop == "steer" else 0}
-  assert car.run(steps=300, **kwargs) == "missing"
+  assert car.run(None, 0, status=1, steps=1000) == "missing"
+  assert len(log) == 1 and "missing" in log[0]
+  assert car.CI.can_parsers["chassis"].message_states[0x218].valid(car.t, False), "0x218 must not count for canValid"
+
+
+def test_a_setting_that_stops_goes_missing_and_comes_back(canbus, log):
+  car = Car()
+  assert car.run(CRUISE_ONLY, 0) == "taccOnly"   # last frame at step 150 of 200
+  left = LAT_ENABLE_MAX_AGE_NS // DT - 50
+  assert car.run(None, 0, steps=left) == "taccOnly" and not log
+  assert car.run(None, 0, steps=5) == "missing"
+  car.run(None, 0, steps=1000)
+  assert len(log) == 1 and "missing" in log[0]
+  assert car.run(CRUISE_ONLY, 0, steps=50) == "taccOnly"
+  assert len(log) == 2 and "known again" in log[1]
+
+
+def test_no_stock_steering_frame_is_missing(canbus):
+  car = Car()
+  assert car.run(CRUISE_ONLY, 0) == "taccOnly"
+  assert car.run(CRUISE_ONLY, None, steps=300) == "missing"
 
 
 def test_lightning_is_unavailable():

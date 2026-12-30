@@ -122,16 +122,19 @@ def next_eps_refusal(count: int, lateral_only_commanded: bool, eac_active: bool)
 
 
 # fsdguard2pnw: the Raven's stock Autosteer/FSD and openpilot must not both be selected (owner, 2026-11-23). Evidence:
-# drives/2026-11-23/tesla-fsd-detection/FSD-SIGNAL-ANALYSIS.md -- 0x399 autopilotStatus read 1 in every TACC-only drive,
-# 2 while FSD was armed and 6 while the stock system steered; stock 0x488 on the autopilot-party bus went from type 0 to 1
-# in the same windows. Only "status 1 and type 0" is clean. Everything else, including a missing or stale frame, is not.
+# docs/pnw/FSDGUARD2PNW.md in openpilot. MCU_latControlEnable (0x218, chassis bus) is the setting on the car's screen: 0 = Traffic-Aware
+# Cruise only, 1 = Autosteer or FSD. It comes every 0.5 s. 0x399 autopilotStatus is not used: it also reads 1 with FSD selected.
 # The names are those of CarStatePnw.TeslaAutopilot in openpilot's custom.capnp. "unavailable" = not decoded on this car.
-def tesla_autopilot_state(status: int, steer_type: int, fresh: bool) -> str:
-  if not fresh:
-    return "missing"
-  if steer_type != 0 or status >= 3:
+LAT_ENABLE_MAX_AGE_NS = 3_000_000_000
+
+
+def tesla_autopilot_state(lat_enable: int | None, steer_type: int | None) -> str:
+  """None = no fresh frame. Only a fresh 0 of both is clean. The values 2 and 3 of the setting were never seen: missing."""
+  if steer_type:
     return "stockSteering"
-  return "taccOnly" if status == 1 else "selected"
+  if lat_enable == 1:
+    return "selected"
+  return "taccOnly" if lat_enable == 0 and steer_type == 0 else "missing"
 
 
 def frame_fresh(cp, name: str) -> bool:
@@ -184,6 +187,8 @@ class CarState(CarStateBase):
     self._dial_start_ns: int | None = None
     self._dial_log_ns: int | None = None   # last fault line
     self._dial_bad_ns = 0                  # last time without a valid value
+    self._ap_ok_ns = 0           # fsdguard2pnw: last time the setting was known
+    self._ap_lost = False
     self._sonar_start_ns: int | None = None
     self._sonar_logged = False   # usshold3pnw: a missing message is logged once a drive
     self.stalk_prev = 0          # teslastalk2pnw: previous FWD/RWD/0 stalk code
@@ -448,12 +453,8 @@ class CarState(CarStateBase):
 
     # LKAS
     ret.stockLkas = cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"] == 2  # LANE_KEEP_ASSIST
-    # fsdguard2pnw: who may steer. The frames are already alive-checked by can_valid; this also names the case.
     if self.pnw.fsd_guard:
-      self.tesla_autopilot = tesla_autopilot_state(
-        int(cp_chassis.vl["AutopilotStatus"]["autopilotStatus"]),
-        int(cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"]),
-        frame_fresh(cp_chassis, "AutopilotStatus") and frame_fresh(cp_ap_party, "DAS_steeringControl"))
+      self.tesla_autopilot = self._read_autopilot(cp_chassis, cp_ap_party)
 
     # Stock Autosteer should be off (includes FSD)
     # ret.invalidLkasSetting = cp_ap_party.vl["DAS_settings"]["DAS_autosteerEnabled"] != 0
@@ -482,6 +483,23 @@ class CarState(CarStateBase):
       self.batt.update(cp_pt)   # chargelog2pnw: telemetry only, never raises
 
     return ret
+
+  def _read_autopilot(self, cp_chassis, cp_ap_party) -> str:
+    """fsdguard2pnw: who may steer. 0x218 is not alive-checked by can_valid, so its age counts here. "missing" for 3 s is logged, and its end."""
+    ts, now = cp_chassis.ts_nanos["MCU_chassisControl"]["MCU_latControlEnable"], cp_chassis._last_update_nanos
+    fresh = ts != 0 and now - ts <= LAT_ENABLE_MAX_AGE_NS
+    lat_enable = int(cp_chassis.vl["MCU_chassisControl"]["MCU_latControlEnable"]) if fresh else None
+    steer_type = int(cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"])
+    state = tesla_autopilot_state(lat_enable, steer_type if frame_fresh(cp_ap_party, "DAS_steeringControl") else None)
+
+    if state != "missing" or self._ap_ok_ns == 0:   # 0 = before the first CAN batch
+      self._ap_ok_ns = now
+    lost = now - self._ap_ok_ns > LAT_ENABLE_MAX_AGE_NS
+    if lost != self._ap_lost:
+      self._ap_lost = lost
+      carlog.warning(f"fsdguard2pnw: the Autosteer/FSD setting is {'missing, openpilot cannot start' if lost else 'known again'}: " +
+                   f"state={state} MCU_latControlEnable (0x218)={lat_enable} fresh={fresh}, 0x488 type={steer_type}")
+    return state
 
   def _read_dial(self, cp) -> int | None:
     """tesladial2pnw: 1 to 7, or None with the reason in the log, as ford/carstate.py _read_gap_setting. The age counts: a frame that never
@@ -529,9 +547,10 @@ class CarState(CarStateBase):
         # bsm2pnw: explicitly subscribe AutopilotStatus (0x399, blind-spot) on the HW3 Raven so its
         # absence trips can_valid (CAN error) instead of silently reading as "no blindspot". freq=0
         # keeps the parser's learned-frequency timeout (same as every other legacy message).
-        # usshold3pnw: nan frequency = not alive-checked, a missing 0x20E must never be a CAN error.
+        # usshold3pnw, fsdguard2pnw: nan frequency = not alive-checked, a missing 0x20E or 0x218 must never be a CAN error.
         Bus.chassis: CANParser(DBC[CP.carFingerprint][Bus.chassis],
-                               [("AutopilotStatus", 0), ("PNW_sonarFront", float("nan"))] if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else [],
+                               [("AutopilotStatus", 0), ("PNW_sonarFront", float("nan")),
+                                ("MCU_chassisControl", float("nan"))] if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else [],
                                CANBUS.chassis if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else CANBUS.party),
       }
 
