@@ -244,6 +244,7 @@ struct CarState {
     available @2 :Bool;
     standstill @4 :Bool;
     nonAdaptive @5 :Bool;
+    distanceSetting @7 :UInt8;  # stock following distance setting, 1 is the closest, 0 if not available
 
     deprecated :group {
       speedOffset @3 :Float32;

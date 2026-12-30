@@ -5,6 +5,9 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.tesla.values import DBC, CANBUS, GEAR_MAP, STEER_THRESHOLD, TeslaFlags, TeslaLegacyParams, CAR, LEGACY_CARS
 
+# DTR_Dist_Rq, the distance dial on the cruise stalk
+DISTANCE_SETTINGS = {0: 1, 33: 2, 66: 3, 100: 4, 133: 5, 166: 6, 200: 7}
+
 class CarState(CarStateBase):
   def __init__(self, CP):
     super().__init__(CP)
@@ -36,6 +39,7 @@ class CarState(CarStateBase):
 
     self.hands_on_level = 0
     self.das_control = None
+    self.distance_setting = 0
 
   def update_autopark_state(self, autopark_state: str, cruise_enabled: bool):
     autopark_now = autopark_state in ("ACTIVE", "COMPLETE", "SELFPARK_STARTED")
@@ -229,7 +233,11 @@ class CarState(CarStateBase):
     # Stock Autosteer should be off (includes FSD)
     # ret.invalidLkasSetting = cp_ap_party.vl["DAS_settings"]["DAS_autosteerEnabled"] != 0
 
-    # Buttons # ToDo: add Gap adjust button
+    # Distance dial, keep the last position if there is no valid value
+    if self.CP.carFingerprint == CAR.TESLA_MODEL_S_HW3:
+      for value in cp_chassis.vl_all["STW_ACTN_RQ"]["DTR_Dist_Rq"]:
+        self.distance_setting = DISTANCE_SETTINGS.get(int(value), self.distance_setting)
+      ret.cruiseState.distanceSetting = self.distance_setting
 
     # Messages needed by carcontroller
     self.das_control = copy.copy(cp_ap_pt.vl["DAS_control"])
@@ -239,12 +247,14 @@ class CarState(CarStateBase):
   @staticmethod
   def get_can_parsers(CP):
     if CP.carFingerprint in LEGACY_CARS:
+      # the distance dial is optional, it must not affect canValid
+      messages = [("STW_ACTN_RQ", float('nan'))] if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else []
       return {
         Bus.party: CANParser(DBC[CP.carFingerprint][Bus.party], [], CANBUS.party),
         Bus.ap_party: CANParser(DBC[CP.carFingerprint][Bus.party], [], CANBUS.autopilot_party),
         Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CANBUS.powertrain),
         Bus.ap_pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CANBUS.autopilot_powertrain),
-        Bus.chassis: CANParser(DBC[CP.carFingerprint][Bus.chassis], [], CANBUS.chassis if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else CANBUS.party),
+        Bus.chassis: CANParser(DBC[CP.carFingerprint][Bus.chassis], messages, CANBUS.chassis if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else CANBUS.party),
       }
 
     return {

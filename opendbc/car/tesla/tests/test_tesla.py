@@ -1,7 +1,8 @@
 import re
 import unittest
 
-from opendbc.car import gen_empty_fingerprint
+from opendbc.can import CANPacker
+from opendbc.car import Bus, gen_empty_fingerprint
 from opendbc.car.structs import CarParams
 from opendbc.car.tesla.interface import CarInterface
 from opendbc.car.tesla.fingerprints import FW_VERSIONS
@@ -86,3 +87,35 @@ class TestTeslaFingerprint(unittest.TestCase):
         fingerprint[1][RADAR_START_ADDR] = 8
       CP = CarInterface.get_params(CAR.TESLA_MODEL_X, fingerprint, [], False, False, False)
       assert CP.radarUnavailable  # Always unavailable since no radar DBC
+
+
+class TestTeslaDistanceDial(unittest.TestCase):
+  def _get_settings(self, values, bus=1, car=CAR.TESLA_MODEL_S_HW3):
+    CP = CarInterface.get_params(car, gen_empty_fingerprint(), [], False, False, False)
+    CI = CarInterface(CP)
+    packer = CANPacker('tesla_can')
+    settings = []
+    for i, value in enumerate(values):
+      can = [] if value is None else [packer.make_can_msg("STW_ACTN_RQ", bus, {"DTR_Dist_Rq": value})]
+      settings.append(CI.update([(int(i * 1e8), can)]).cruiseState.distanceSetting)
+    return settings, CI
+
+  def test_positions(self):
+    settings, _ = self._get_settings([0, 33, 66, 100, 133, 166, 200])
+    assert settings == [1, 2, 3, 4, 5, 6, 7]
+
+  def test_no_valid_value(self):
+    # no message must not read as position 1, the closest
+    assert self._get_settings([None, 255, 99])[0] == [0, 0, 0]
+    # keep the last position
+    assert self._get_settings([166, None, 255, 99, 33])[0] == [6, 6, 6, 6, 2]
+
+  def test_only_model_s_hw3_chassis_bus(self):
+    assert self._get_settings([33], bus=4)[0] == [0]
+    for car in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_S_HW2, CAR.TESLA_MODEL_X_HW1, CAR.TESLA_MODEL_X_HW2):
+      for bus in (0, 1):
+        assert self._get_settings([33], bus=bus, car=car)[0] == [0]
+
+  def test_does_not_affect_can_valid(self):
+    _, CI = self._get_settings([33])
+    assert CI.can_parsers[Bus.chassis].message_states[0x45].ignore_alive
