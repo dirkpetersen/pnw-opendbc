@@ -296,6 +296,7 @@ class CarStateBase(ABC):
     self.speed_limit_sign_status: str = "unavailable" # unavailable, valid, noLimit, stale
     self.lead_object_dist: float = float("nan")       # autostart2pnw: m, Ford's own lead object, NaN = none
     self.lead_obstacle: bool = False                  # autostart2pnw: Ford has a near object in front that is not a vehicle
+    self.front_sonar: float = float("nan")            # usshold3pnw: m, the front centre ultrasonic sensors, inf = they see nothing, NaN = no message
 
     Q = [[0.0, 0.0], [0.0, 100.0]]
     R = 0.3

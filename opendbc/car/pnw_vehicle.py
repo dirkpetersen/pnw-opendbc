@@ -94,6 +94,10 @@ class PnwVehicle:
     # this car only. Mirrors selfdrive/controls/lib/pnw_vehicle.py.
     self.dial_gap: bool = fp == "TESLA_MODEL_S_HW3" and self.op_long
 
+    # usshold3pnw: carstate reads the front ultrasonic sensors (0x20E on the chassis bus) into front_sonar. Read only. Checked in the logs of
+    # this car only. Mirrors selfdrive/controls/lib/pnw_vehicle.py.
+    self.front_sonar: bool = fp == "TESLA_MODEL_S_HW3" and self.op_long
+
     # brakelamp2pnw: with openpilot longitudinal the motor slows alone while it can (opt-out toggle DisableFordSmootherBrakeLights). The limits
     # are measured on this truck only. Mirrors selfdrive/controls/lib/pnw_vehicle.py.
     self.motor_first_braking: bool = fp == "FORD_F_150_LIGHTNING_MK1" and self.op_long

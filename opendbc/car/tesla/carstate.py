@@ -87,6 +87,13 @@ DIAL_POSITIONS = {0: 1, 33: 2, 66: 3, 100: 4, 133: 5, 166: 6, 200: 7}
 DIAL_MAX_AGE_NS = 1_000_000_000   # the frame comes at 10 Hz
 DIAL_LOG_NS = 10_000_000_000      # at most one fault line in this time, and the wait before "never received" is logged
 
+# usshold3pnw: PNW_sonarFront (0x20E), 25 Hz. Layout and idea: GitHub user davidadamjeff. Checked in 5.7 h of this car's logs (docs/pnw/USSHOLD2PNW.md)
+SONAR_MAX_AGE_NS = 500_000_000
+SONAR_START_NS = 10_000_000_000   # the wait before "never received" is logged
+SONAR_NOTHING = 500               # cm
+# What only one of the two sees counts only here. Both see a car that is farther away. Alone there: echoes of cars beside us, and once 16 cm on a free road
+SONAR_ALONE = range(21, 201)      # cm
+
 
 # teslastalk2pnw: the EPS refusal detector (Fable finding 2, CLAUDE.md Rule 2).
 #
@@ -177,6 +184,8 @@ class CarState(CarStateBase):
     self._dial_start_ns: int | None = None
     self._dial_log_ns: int | None = None   # last fault line
     self._dial_bad_ns = 0                  # last time without a valid value
+    self._sonar_start_ns: int | None = None
+    self._sonar_logged = False   # usshold3pnw: a missing message is logged once a drive
     self.stalk_prev = 0          # teslastalk2pnw: previous FWD/RWD/0 stalk code
     self.eps_refusal_cnt = 0     # teslastalk2pnw: consecutive lateral-only-commanded && !EAC_ACTIVE frames
     self.eps_refused = False     # teslastalk2pnw: the detector's verdict (card.py logs it)
@@ -463,6 +472,8 @@ class CarState(CarStateBase):
 
     if self.pnw.dial_gap:
       self.gap_setting = self._read_dial(cp_chassis)
+    if self.pnw.front_sonar:
+      self.front_sonar = self._read_sonar(cp_chassis)
 
     # Messages needed by carcontroller
     self.das_control = copy.copy(cp_ap_pt.vl["DAS_control"])
@@ -491,6 +502,20 @@ class CarState(CarStateBase):
         carlog.warning(f"tesladial2pnw: DTR_Dist_Rq (0x45) valid again: position {DIAL_POSITIONS[raw]}")
     return None if why else DIAL_POSITIONS[raw]
 
+  def _read_sonar(self, cp) -> float:
+    """usshold3pnw: m, the nearer one of the two front centre sensors. inf = nothing in their range, NaN = no message (logged once)."""
+    ts, now = cp.ts_nanos["PNW_sonarFront"]["sonarFront2"], cp._last_update_nanos
+    if ts == 0 or now - ts > SONAR_MAX_AGE_NS:
+      if self._sonar_start_ns is None and now != 0:   # 0 = before the first CAN batch
+        self._sonar_start_ns = now
+      if not self._sonar_logged and now != 0 and (ts != 0 or now - self._sonar_start_ns >= SONAR_START_NS):
+        self._sonar_logged = True
+        carlog.warning(f"usshold3pnw: PNW_sonarFront (0x20E) {'never received' if ts == 0 else 'older than 0.5 s'}: the front sensors hold no start")
+      return float("nan")
+    a, b = sorted(int(cp.vl["PNW_sonarFront"][s]) or SONAR_NOTHING for s in ("sonarFront2", "sonarFront3"))   # 0 was never seen
+    cm = b if b >= SONAR_NOTHING and a not in SONAR_ALONE else a
+    return float("inf") if cm >= SONAR_NOTHING else cm / 100
+
   @staticmethod
   def get_can_parsers(CP):
     if CP.carFingerprint in LEGACY_CARS:
@@ -504,8 +529,9 @@ class CarState(CarStateBase):
         # bsm2pnw: explicitly subscribe AutopilotStatus (0x399, blind-spot) on the HW3 Raven so its
         # absence trips can_valid (CAN error) instead of silently reading as "no blindspot". freq=0
         # keeps the parser's learned-frequency timeout (same as every other legacy message).
+        # usshold3pnw: nan frequency = not alive-checked, a missing 0x20E must never be a CAN error.
         Bus.chassis: CANParser(DBC[CP.carFingerprint][Bus.chassis],
-                               [("AutopilotStatus", 0)] if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else [],
+                               [("AutopilotStatus", 0), ("PNW_sonarFront", float("nan"))] if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else [],
                                CANBUS.chassis if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else CANBUS.party),
       }
 

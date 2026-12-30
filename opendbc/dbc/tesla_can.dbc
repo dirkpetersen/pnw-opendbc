@@ -668,6 +668,14 @@ BO_ 522 BrakeMessage: 8 XXX
  SG_ driverBrakeStatus : 2|2@1+ (1,0) [0|3] "" XXX
  SG_ ESP_yawRate : 32|12@1+ (0.001,-2) [-2|2.095] "rad/s" XXX
 
+BO_ 526 PNW_sonarFront: 8 XXX
+ SG_ sonarFront0 : 0|9@1+ (1,0) [0|511] "cm" XXX
+ SG_ sonarFront1 : 9|9@1+ (1,0) [0|511] "cm" XXX
+ SG_ sonarFront2 : 18|9@1+ (1,0) [0|511] "cm" XXX
+ SG_ sonarFront3 : 27|9@1+ (1,0) [0|511] "cm" XXX
+ SG_ sonarFront4 : 36|9@1+ (1,0) [0|511] "cm" XXX
+ SG_ sonarFront5 : 45|9@1+ (1,0) [0|511] "cm" XXX
+
 BO_ 529 RCM_status: 8 RCM
  SG_ RCM_driverOrientationInitStatus : 2|3@0+ (1,0) [0|7] "" GTW,OCS
  SG_ RCM_armStatus : 5|2@0+ (1,0) [0|3] "" GTW,OCS
