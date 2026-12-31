@@ -141,10 +141,10 @@ class TestDecode:
     assert car.sign() == (0.0, SignStatus.unavailable)
     assert logs == []
 
-  def test_tesla_is_unavailable(self):
+  def test_a_tesla_without_the_decode_is_unavailable(self):
     from opendbc.car.tesla.values import CAR as TESLA
-    CarInterface = interfaces[TESLA.TESLA_MODEL_S_HW3]
-    CI = CarInterface(CarInterface.get_params(TESLA.TESLA_MODEL_S_HW3, gen_empty_fingerprint(), [], False, False, False))
+    CarInterface = interfaces[TESLA.TESLA_MODEL_3]
+    CI = CarInterface(CarInterface.get_params(TESLA.TESLA_MODEL_3, gen_empty_fingerprint(), [], False, False, False))
     CI.update([(DT, [])])
     assert (CI.CS.speed_limit_sign, CI.CS.speed_limit_sign_status) == (0.0, SignStatus.unavailable)
 

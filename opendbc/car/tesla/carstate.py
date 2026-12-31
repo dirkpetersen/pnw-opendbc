@@ -135,6 +135,11 @@ GPS_SILENT_NS = 10_000_000_000    # this long without a frame is logged
 GPS_VEL_MAX_AGE_NS = 2_500_000_000
 GPS_MAX_ACCURACY = 20.            # m, 8.2 is the worst in 5 h of logs
 
+# teslalimit2pnw: AutopilotStatus (0x399, 2 Hz) DAS_fusedSpeedLimit. The unit bit is in 0x2F8 (1 Hz)
+LIMIT_MAX_AGE_NS = 2_000_000_000        # as SIGN_STALE_S of the Ford
+LIMIT_UNIT_MAX_AGE_NS = 5_000_000_000
+LIMIT_LOG_NS = 10_000_000_000           # at most one line in this time
+
 
 def tesla_autopilot_state(lat_enable: int | None, steer_type: int | None) -> str:
   """None = no fresh frame. Only a fresh 0 of both is clean. The values 2 and 3 of the setting were never seen: missing."""
@@ -204,6 +209,9 @@ class CarState(CarStateBase):
     self._cargps_start_ns = 0
     self._cargps_why: str | None = None   # the state that is in the log, "" = good
     self._cargps_err = 0
+    self._limit_logged = ""      # teslalimit2pnw: the state that is in the log
+    self._limit_log_ns = 0
+    self._limit_err = 0
     self.stalk_prev = 0          # teslastalk2pnw: previous FWD/RWD/0 stalk code
     self.eps_refusal_cnt = 0     # teslastalk2pnw: consecutive lateral-only-commanded && !EAC_ACTIVE frames
     self.eps_refused = False     # teslastalk2pnw: the detector's verdict (card.py logs it)
@@ -490,6 +498,8 @@ class CarState(CarStateBase):
       self.front_sonar = self._read_sonar(cp_chassis)
     if self.pnw.car_gps:
       self._publish_car_gps(cp_chassis)
+    if self.pnw.camera_speed_limit:
+      self.speed_limit_sign, self.speed_limit_sign_status = self._read_speed_limit(cp_chassis, speed_units)
 
     # Messages needed by carcontroller
     self.das_control = copy.copy(cp_ap_pt.vl["DAS_control"])
@@ -595,6 +605,35 @@ class CarState(CarStateBase):
     if why != self._cargps_why:
       self._cargps_why = why
       carlog.warning(f"teslagps2pnw: the car's GPS (0x3D8) is {'not used: ' + why if why else 'good'}")
+
+  def _read_speed_limit(self, cp, cluster_units) -> tuple[float, str]:
+    """teslalimit2pnw: (the car's own speed limit in mph, status), for the fields of the Ford's sign camera. In effect it is the car's MAP: the camera
+    part (DAS_visionOnlySpeedLimit) never had a value in 5 h of logs. Only mph was ever seen, so with any other or no unit there is no limit.
+    Never raises: that would take down card."""
+    value, status, why = 0., "stale", "no fresh 0x399"
+    try:
+      now = cp._last_update_nanos
+      ts, unit_ts = cp.ts_nanos["AutopilotStatus"]["DAS_fusedSpeedLimit"], cp.ts_nanos["UI_gpsVehicleSpeed"]["UI_mapSpeedLimitUnits"]
+      if now - ts <= LIMIT_MAX_AGE_NS:
+        raw = cp.vl["AutopilotStatus"]["DAS_fusedSpeedLimit"]
+        if now - unit_ts > LIMIT_UNIT_MAX_AGE_NS:
+          why = "the unit is not known (0x2F8)"
+        elif cp.vl["UI_gpsVehicleSpeed"]["UI_mapSpeedLimitUnits"] != 0 or cluster_units != "MPH":
+          why = "the unit is not mph"
+        elif 0 < raw < 155:   # 0 = unknown, 155 = none
+          value, status, why = raw, "valid", f"{raw:.0f} mph"
+        else:
+          status, why = "noLimit", "the car has no limit"
+      self._limit_log_ns = self._limit_log_ns or now   # no line in the first 10 s: the frames come late when the car wakes up
+      if why != self._limit_logged and now - self._limit_log_ns >= LIMIT_LOG_NS:
+        self._limit_logged, self._limit_log_ns = why, now
+        carlog.warning(f"teslalimit2pnw: speed limit of the car: {why} ({status})")
+    except Exception:
+      self._limit_err += 1
+      if self._limit_err == 1 or self._limit_err % 6000 == 0:
+        carlog.exception("teslalimit2pnw: speed limit decode failed (%d so far), only the map counts", self._limit_err)
+      return 0., "stale"
+    return value, status
 
   @staticmethod
   def get_can_parsers(CP):
