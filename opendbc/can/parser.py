@@ -127,6 +127,7 @@ class CANParser:
     self.ts_nanos: dict[int | str, dict[str, int]] = {}
     self.addresses: set[int] = set()
     self.message_states: dict[int, MessageState] = {}
+    self._filled_addrs: set[int] = set()  # the messages with values in vl_all
 
     for name_or_addr, freq in messages:
       if isinstance(name_or_addr, numbers.Number):
@@ -194,13 +195,12 @@ class CANParser:
   def can_valid(self) -> bool:
     valid = True
     counters_valid = True
-    bus_timeout = self.bus_timeout
     invalid_messages = set()
     for state in self.message_states.values():
       if state.counter_fail >= MAX_BAD_COUNTER:
         counters_valid = False
         state.rate_limited_log(self._last_update_nanos, f"counter invalid, {state.counter_fail=} {MAX_BAD_COUNTER=}")
-      if not state.valid(self._last_update_nanos, bus_timeout):
+      if not state.valid(self._last_update_nanos, False):
         valid = False
         invalid_messages.add(state.address)
 
@@ -218,11 +218,12 @@ class CANParser:
     if strings and not isinstance(strings[0], list | tuple):
       strings = [strings]
 
-    for addr in self.addresses:
-      for k in self.vl_all[addr]:
-        self.vl_all[addr][k].clear()
+    for addr in self._filled_addrs:
+      for v in self.vl_all[addr].values():
+        v.clear()
 
     updated_addrs: set[int] = set()
+    self._filled_addrs = updated_addrs
     for entry in strings:
       t = entry[0]
       frames = entry[1]

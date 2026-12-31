@@ -5,6 +5,7 @@ from opendbc.can import CANPacker, CANParser
 from opendbc.can.tests import TEST_DBC
 
 MAX_BAD_COUNTER = 5
+CAN_INVALID_CNT = 5
 
 
 class TestCanParserPacker(unittest.TestCase):
@@ -297,6 +298,55 @@ class TestCanParserPacker(unittest.TestCase):
       assert vl_all == user_brake_vals
       if len(user_brake_vals):
         assert vl_all[-1] == parser.vl["VSA_STATUS"]["USER_BRAKE"]
+
+  def test_updated_is_cleared(self):
+    """vl_all holds only the values of the last update() call, also for a message that call did not have"""
+    dbc_file = "honda_civic_touring_2016_can_generated"
+    parser = CANParser(dbc_file, [("VSA_STATUS", 50), ("STEER_MOTOR_TORQUE", 50)], 0)
+    packer = CANPacker(dbc_file)
+
+    def brake(v):
+      return packer.make_can_msg("VSA_STATUS", 0, {"USER_BRAKE": v})
+
+    def torque(v):
+      return packer.make_can_msg("STEER_MOTOR_TORQUE", 0, {"MOTOR_TORQUE": v})
+
+    t = 0
+    for msgs, brakes, torques in (
+      ([brake(1), brake(2)], [1, 2], []),
+      ([brake(3)], [3], []),
+      ([torque(4)], [], [4]),
+      ([brake(5), torque(6)], [5], [6]),
+      ([], [], []),
+      ([], [], []),
+      ([torque(7)], [], [7]),
+    ):
+      t += 1
+      parser.update([t, msgs])
+      assert parser.vl_all["VSA_STATUS"]["USER_BRAKE"] == brakes
+      assert parser.vl_all["STEER_MOTOR_TORQUE"]["MOTOR_TORQUE"] == torques
+
+    # nothing at all: no frames, no time
+    parser.update([])
+    assert parser.vl_all["STEER_MOTOR_TORQUE"]["MOTOR_TORQUE"] == []
+    assert parser.vl["VSA_STATUS"]["USER_BRAKE"] == 5
+    assert parser.vl["STEER_MOTOR_TORQUE"]["MOTOR_TORQUE"] == 7
+
+  def test_silent_bus_and_can_valid(self):
+    """A silent bus is bus_timeout after 0.5 s, can_valid goes only by the 10 periods of each message"""
+    dbc_file = "honda_civic_touring_2016_can_generated"
+    parser = CANParser(dbc_file, [("VSA_STATUS", 1)], 0)
+    packer = CANPacker(dbc_file)
+    parser.update([1, [packer.make_can_msg("VSA_STATUS", 0, {})]])
+    state = next(iter(parser.message_states.values()))
+    for ms, bus_timeout, valid in ((0, False, True), (500, False, True), (501, True, True), (10_000, True, True), (10_001, True, False)):
+      t = 1 + ms * 1_000_000
+      parser.update([t, []])
+      assert parser.bus_timeout is bus_timeout, ms
+      assert state.valid(t, False) is state.valid(t, True) is valid, ms
+      for _ in range(CAN_INVALID_CNT):
+        can_valid = parser.can_valid
+      assert can_valid is valid, ms
 
   def test_timestamp_nanos(self):
     """Test message timestamp dict"""

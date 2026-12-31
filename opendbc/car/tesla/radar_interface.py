@@ -12,6 +12,9 @@ BOSCH_NUM_POINTS = 32
 BOSCH_RADAR_POINT_FRQ = 8
 BOSCH_TRIGGER_MSG = 878
 
+# all that _update reads of the RadarPoint messages. The other signals stay 0.0 in rcp.vl
+POINT_SIGNALS = ('Index', 'Index2', 'Tracked', 'LongDist', 'LatDist', 'LongSpeed', 'ProbExist')
+
 
 def _is_bosch_radar(CP):
   return CP.carFingerprint in BOSCH_RADAR_CARS
@@ -38,7 +41,12 @@ def get_radar_can_parser(CP):
       (f'RadarPoint{i}_B', freq),
     ])
 
-  return CANParser(DBC[CP.carFingerprint][Bus.radar], messages, CANBUS.radar)
+  parser = CANParser(DBC[CP.carFingerprint][Bus.radar], messages, CANBUS.radar)
+  # the points are most of the CAN load of this parser. They have no counter and no checksum, so nothing else needs their other signals
+  for state in parser.message_states.values():
+    if state.name.startswith('RadarPoint'):
+      state.signals = [s for s in state.signals if s.name in POINT_SIGNALS]
+  return parser
 
 
 class RadarInterface(RadarInterfaceBase):
