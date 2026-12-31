@@ -98,6 +98,10 @@ class PnwVehicle:
     # this car only. Mirrors selfdrive/controls/lib/pnw_vehicle.py.
     self.front_sonar: bool = fp == "TESLA_MODEL_S_HW3" and self.op_long
 
+    # teslagps2pnw: the Tesla carstate publishes the car's own GPS fix (0x3D8, chassis bus) as CarGps. The Ford's publisher does not ask this: it
+    # looks for its messages in the DBC. Read only. Mirrors selfdrive/controls/lib/pnw_vehicle.py.
+    self.car_gps: bool = fp in ("FORD_F_150_LIGHTNING_MK1", "TESLA_MODEL_S_HW3")
+
     # brakelamp2pnw: with openpilot longitudinal the motor slows alone while it can (opt-out toggle DisableFordSmootherBrakeLights). The limits
     # are measured on this truck only. Mirrors selfdrive/controls/lib/pnw_vehicle.py.
     self.motor_first_braking: bool = fp == "FORD_F_150_LIGHTNING_MK1" and self.op_long

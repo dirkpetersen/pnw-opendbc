@@ -1,4 +1,5 @@
 import copy
+import time
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, structs, create_button_events
 from opendbc.car.battstatus_pnw import TESLA_FIELDS, BattStatus
@@ -128,6 +129,13 @@ def next_eps_refusal(count: int, lateral_only_commanded: bool, eac_active: bool)
 LAT_ENABLE_MAX_AGE_NS = 3_000_000_000
 
 
+# teslagps2pnw: MCU_locationStatus (0x3D8) and UI_gpsVehicleSpeed (0x2F8), both at 1 Hz on the chassis bus, up to 27 s late after the car wakes up.
+# No sky: the car computes its position from its wheels, HDOP reads 23.1 and the accuracy grows slowly (docs/pnw/TESLAGPS2PNW.md in openpilot)
+GPS_SILENT_NS = 10_000_000_000    # this long without a frame is logged
+GPS_VEL_MAX_AGE_NS = 2_500_000_000
+GPS_MAX_ACCURACY = 20.            # m, 8.2 is the worst in 5 h of logs
+
+
 def tesla_autopilot_state(lat_enable: int | None, steer_type: int | None) -> str:
   """None = no fresh frame. Only a fresh 0 of both is clean. The values 2 and 3 of the setting were never seen: missing."""
   if steer_type:
@@ -191,6 +199,11 @@ class CarState(CarStateBase):
     self._ap_lost = False
     self._sonar_start_ns: int | None = None
     self._sonar_logged = False   # usshold3pnw: a missing message is logged once a drive
+    self._cargps_params = None   # teslagps2pnw: opened at the first fix
+    self._cargps_ts = 0          # last position frame, 0 = none yet
+    self._cargps_start_ns = 0
+    self._cargps_why: str | None = None   # the state that is in the log, "" = good
+    self._cargps_err = 0
     self.stalk_prev = 0          # teslastalk2pnw: previous FWD/RWD/0 stalk code
     self.eps_refusal_cnt = 0     # teslastalk2pnw: consecutive lateral-only-commanded && !EAC_ACTIVE frames
     self.eps_refused = False     # teslastalk2pnw: the detector's verdict (card.py logs it)
@@ -475,6 +488,8 @@ class CarState(CarStateBase):
       self.gap_setting = self._read_dial(cp_chassis)
     if self.pnw.front_sonar:
       self.front_sonar = self._read_sonar(cp_chassis)
+    if self.pnw.car_gps:
+      self._publish_car_gps(cp_chassis)
 
     # Messages needed by carcontroller
     self.das_control = copy.copy(cp_ap_pt.vl["DAS_control"])
@@ -534,6 +549,53 @@ class CarState(CarStateBase):
     cm = b if b >= SONAR_NOTHING and a not in SONAR_ALONE else a
     return float("inf") if cm >= SONAR_NOTHING else cm / 100
 
+  def _publish_car_gps(self, cp) -> None:
+    """teslagps2pnw: the car's own GPS fix to /dev/shm CarGps, at each new position frame. The keys are those of ford/carstate.py _publish_car_gps.
+    A bad fix is not published: after 2.5 s without one mapd_configd uses the comma's GPS. Never raises: that would take down card."""
+    try:
+      now, ts = cp._last_update_nanos, cp.ts_nanos["MCU_locationStatus"]["MCU_latitude"]
+      if ts == self._cargps_ts:
+        self._cargps_start_ns = self._cargps_start_ns or now
+        if now - max(ts, self._cargps_start_ns) > GPS_SILENT_NS:
+          self._log_car_gps("never received" if ts == 0 else "no message for 10 s")
+        return
+      self._cargps_ts = ts
+      pos, vel = cp.vl["MCU_locationStatus"], cp.vl["UI_gpsVehicleSpeed"]
+      vel_ts = cp.ts_nanos["UI_gpsVehicleSpeed"]["UI_gpsVehicleHeading"]
+      if pos["MCU_latitude"] == 0 or pos["MCU_longitude"] == 0:
+        why = "position is zero"
+      elif not 0 < pos["MCU_gpsAccuracy"] <= GPS_MAX_ACCURACY:
+        why = "accuracy is zero or worse than 20 m"
+      elif vel_ts == 0 or now - vel_ts > GPS_VEL_MAX_AGE_NS:
+        why = "no fresh speed and heading (0x2F8)"
+      elif vel["UI_gpsNmeaMIA"] or vel["UI_gpsVehicleHeading"] > 360 or vel["UI_gpsVehicleSpeed"] > 250:
+        why = "speed and heading (0x2F8) are not valid"
+      else:
+        why = ""
+        if self._cargps_params is None:
+          from openpilot.common.params import Params
+          self._cargps_params = Params("/dev/shm/params")
+        self._cargps_params.put("CarGps", {
+          "lat": round(pos["MCU_latitude"], 6),
+          "lon": round(pos["MCU_longitude"], 6),
+          "hdg": round(vel["UI_gpsVehicleHeading"], 1),
+          "spd": round(vel["UI_gpsVehicleSpeed"] * CV.KPH_TO_MPH, 1),   # MPH, as the Ford
+          "hdop": round(vel["UI_gpsHDOP"], 1),
+          "acc": round(pos["MCU_gpsAccuracy"], 1),
+          "ts": round(time.time(), 2),
+          "age": round((now - ts) / 1e9, 2),   # s since the position frame came
+        })
+      self._log_car_gps(why)
+    except Exception:
+      self._cargps_err += 1
+      if self._cargps_err == 1 or self._cargps_err % 300 == 0:
+        carlog.exception("teslagps2pnw: CarGps publish failed (%d so far), the maps use the comma's GPS", self._cargps_err)
+
+  def _log_car_gps(self, why: str) -> None:
+    if why != self._cargps_why:
+      self._cargps_why = why
+      carlog.warning(f"teslagps2pnw: the car's GPS (0x3D8) is {'not used: ' + why if why else 'good'}")
+
   @staticmethod
   def get_can_parsers(CP):
     if CP.carFingerprint in LEGACY_CARS:
@@ -547,10 +609,12 @@ class CarState(CarStateBase):
         # bsm2pnw: explicitly subscribe AutopilotStatus (0x399, blind-spot) on the HW3 Raven so its
         # absence trips can_valid (CAN error) instead of silently reading as "no blindspot". freq=0
         # keeps the parser's learned-frequency timeout (same as every other legacy message).
-        # usshold3pnw, fsdguard2pnw: nan frequency = not alive-checked, a missing 0x20E or 0x218 must never be a CAN error.
+        # usshold3pnw, fsdguard2pnw, teslagps2pnw: nan frequency = not alive-checked, a missing 0x20E, 0x218, 0x3D8 or 0x2F8 must never be a
+        # CAN error. All are named here, because an index of an unknown message registers it alive-checked.
         Bus.chassis: CANParser(DBC[CP.carFingerprint][Bus.chassis],
                                [("AutopilotStatus", 0), ("PNW_sonarFront", float("nan")),
-                                ("MCU_chassisControl", float("nan"))] if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else [],
+                                ("MCU_chassisControl", float("nan")), ("MCU_locationStatus", float("nan")),
+                                ("UI_gpsVehicleSpeed", float("nan"))] if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else [],
                                CANBUS.chassis if CP.carFingerprint == CAR.TESLA_MODEL_S_HW3 else CANBUS.party),
       }
 
