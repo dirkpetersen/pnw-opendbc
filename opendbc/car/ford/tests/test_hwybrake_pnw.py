@@ -66,8 +66,8 @@ class Truck:
       ext.sm.valid["radarState"] = True
     ext.update_sm = update_sm
 
-  def run(self, request, speeds, pitch=0.):
-    """One 100 Hz frame per speed; returns the ACCDATA sent."""
+  def run(self, request, speeds, pitch=0., a_ego=None):
+    """One 100 Hz frame per speed; returns the ACCDATA sent. The truck does what is asked, unless a_ego is given."""
     cc = structs.CarControl(enabled=True, latActive=True, longActive=True, orientationNED=[0., pitch, 0.])
     cc.actuators.accel = float(request)
     cc.actuators.longControlState = structs.CarControl.Actuators.LongControlState.pid
@@ -76,6 +76,7 @@ class Truck:
     for v in speeds:
       cs = self.ci.CS.out
       cs.vEgo = cs.vEgoRaw = float(v)
+      cs.aEgo = float(request if a_ego is None else a_ego)
       cs.standstill, cs.canValid = False, True
       _, msgs = self.ci.apply(cc, int(self.t * 1e9))
       self.t += DT_CTRL

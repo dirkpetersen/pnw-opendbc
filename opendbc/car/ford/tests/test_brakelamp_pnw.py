@@ -307,7 +307,7 @@ def test_unknown_slope_or_speed_gives_the_stock_bit(make, ned, v):
   A speed that is not a number is checked in this step only: in the whole controller accel is then NaN and the message cannot be packed, as
   with the stock rule. The speed is a 16 bit integer in CAN, so it does not happen in the truck."""
   cc = make().ci.CC
-  cs = SimpleNamespace(regen_cap=FULL, regen_cap_why="", batt_limit="", out=SimpleNamespace(vEgo=v))
+  cs = SimpleNamespace(regen_cap=FULL, regen_cap_why="", batt_limit="", out=SimpleNamespace(vEgo=v, aEgo=0.))
   for was in (False, True):
     for request, accel in ((0., -0.6), (0.05, -0.4), (-0.05, 0.93), (-0.05, 0.2), (-0.3, -0.3), (-0.45, -0.1), (0.4, 0.4)):
       p = accel + math.sin(ned[1]) * ACCELERATION_DUE_TO_GRAVITY if ned else accel
@@ -626,6 +626,182 @@ def test_missing_messages_never_make_the_car_invalid():
   assert ci.CS.regen_cap == 0. and "missing" in ci.CS.regen_cap_why
   other = car(alpha_long=False)
   assert all(name not in other.can_parsers[k].vl for name in cs_mod.CarState.REGEN_MSGS for k in other.can_parsers)
+
+
+# --- motorshort3pnw: the live check
+
+WEAK = "motor slowed less than asked"
+DRAG = lambda v: 0.05 + 0.00034 * v * v   # noqa: E731  m/s^2, from the recordings
+
+
+def drive(truck, share, v, slope=0., request=-0.35, seconds=20., noise=0., react=0.):
+  """A simple truck. The motor slows with at most 490 Nm (0.31 m/s^2) without the brake bit and gives only share of it; the torque changes
+  by 1 m/s^2 per s; the brakes need 0.35 s and then do what is asked. slope in m/s^2, up is +; openpilot reads 0.2 more.
+  react: the request grows by this for each m/s that the truck is too fast, 0 = the worst case.
+  Returns the trips as (time, speed not taken away until then), all brake bits and the speed that is missing at the end."""
+  rng, pitch, cc = np.random.default_rng(1), pitch_of(slope + 0.2), truck.ci.CC
+  motor, a, want, t, trips, bits, on_since = DRAG(v) + slope, 0., v, 0., [], [], None
+  while t < seconds and v > 2.5:
+    was = cc._motor_short_until
+    ask = request - react * (v - want)
+    m = truck.run(ask, [v] * 2, pitch, a_ego=a + rng.normal(0., noise))[-1]
+    bits.append(m.brake)
+    on_since = (t if on_since is None else on_since) if m.brake else None
+    if cc._motor_short_until != was:
+      trips.append((t, v - want))
+    asked = float(np.clip((0. if m.gas == -5. else m.gas) + slope + DRAG(v), -0.31, 2.))
+    asked = asked * share if asked < 0. else asked
+    motor += float(np.clip(asked - motor, -0.02, 0.02))
+    a = min(motor - slope - DRAG(v), m.accel if on_since is not None and t - on_since > 0.35 else 9.)
+    v, want, t = v + a * 0.02, want + request * 0.02, t + 0.02
+  return trips, bits, v - want
+
+
+@pytest.mark.parametrize("v,slope,late,lost", [(20., -0.15, 4.5, 1.4), (12., 0., 8., 2.1), (12., -0.15, 3.5, 1.3), (6., 0., 6., 1.7),
+  (6., -0.15, 3.2, 1.3), (4., 0., 5.3, 1.5),
+])
+def test_a_motor_that_gives_nothing_is_found(make, v, slope, late, lost):
+  """flat, downhill and slow, with the noise of aEgo; the request stays the same, which is the worst case"""
+  truck = make()
+  truck.run(0.5, [v] * 40)
+  trips, bits, missing = drive(truck, 0., v, slope, noise=0.35, seconds=12.)
+  assert len(trips) == 1 and trips[0][0] < late and trips[0][1] < lost
+  i = int(trips[0][0] / 0.02)
+  assert not any(bits[:i - 1]) and all(bits[i + 1:])   # on once, no flashing
+  assert missing < lost + 0.3
+  assert truck.ci.CC._motor_first_tele["blWhy"] == WEAK and not truck.ci.CC._motor_first
+  quiet = make()
+  quiet.ci.CC._motor_too_weak = lambda *a: False
+  quiet.run(0.5, [v] * 40)
+  assert drive(quiet, 0., v, slope, noise=0.35, seconds=12.)[2] > missing + 0.5   # without the check the brakes do not come
+
+
+@pytest.mark.parametrize("v", [4., 12., 30.])
+def test_downhill_the_brakes_come_before_the_check(make, v):
+  truck = make()
+  truck.run(0.5, [v] * 40)
+  trips, bits, missing = drive(truck, 0., v, -0.4, noise=0.35)
+  assert not trips and all(bits[20:]) and missing < 0.5
+
+
+@pytest.mark.parametrize("v,slope", [(30., 0.), (30., -0.2), (20., 0.), (12., 0.), (6., 0.), (4., 0.), (12., 0.5), (30., 1.)])
+def test_a_good_motor_never_trips(make, v, slope):
+  for request in (-0.1, -0.2, -0.3, -0.4):
+    truck = make()
+    truck.run(0.5, [v] * 40)
+    trips, bits, _ = drive(truck, 1., v, slope, request, noise=0.35)
+    assert not trips, request
+
+
+def test_a_trip_gives_the_stock_rule_for_five_minutes_and_says_so(monkeypatch, make):
+  truck, stock, lines = make(), make(on=False), []
+  cc = truck.ci.CC
+  monkeypatch.setattr(cc_mod.carlog, "warning", lambda m, *a: lines.append(m))
+  for t in (truck, stock):
+    t.run(0.5, [20.] * 1200)
+  lines.clear()
+  sent = truck.run(-0.3, [20.] * 400, a_ego=0.)
+  i = next(i for i, m in enumerate(sent) if m.brake)
+  assert 2. < i * 0.02 < 4. and all(m.brake == 1 for m in sent[i:]) and not cc._motor_first
+  assert sum(WEAK in m and "motorshort3pnw" in m for m in lines) == 1
+  for t in (truck, stock):
+    t.run(0.5, [20.] * 100)
+  assert 29500 < cc._motor_short_until - cc.frame < 30000
+  for args in road(8, 8000):   # what the stock rule sends, also while the truck does not slow
+    a, b = truck.run(*args, a_ego=0.), stock.run(*args, a_ego=0.)
+    assert a == b
+    assert not cc._motor_first and cc._motor_first_tele["blWhy"] == WEAK and not cc._motor_first_tele["blWant"]
+  cc._motor_short_until = cc.frame + 200
+  while cc.frame < cc._motor_short_until - 2:
+    truck.run(0.5, [20.] * 2)
+    assert not cc._motor_first
+  truck.run(-0.1, [20.] * 200)
+  assert not cc._motor_first and cc.brake_request   # not in a slowing
+  truck.run(0.5, [20.] * 1100)
+  assert cc._motor_first and cc._motor_first_tele["blWhy"] == "" and sum("motorshort3pnw" in m for m in lines) == 1
+
+
+@pytest.mark.parametrize("share,slope", [(0., 0.), (0., -0.3), (0.3, -0.3), (0.5, -0.3)])
+def test_a_weak_motor_does_not_make_the_brake_lights_flash(make, share, slope):
+  """5.5 minutes of slowing 15 s and driving 10 s, aEgo with noise"""
+  truck, trips = make(), []
+  for _ in range(13):
+    truck.run(0.5, [12.] * 1000)
+    found, bits, _ = drive(truck, share, 12., slope, seconds=15., noise=0.35)
+    trips += found
+    assert sum(x != y for x, y in zip(bits, bits[1:], strict=False)) <= 1   # goes on once in a slowing, and stays
+  assert len(trips) <= 2
+
+
+def test_brakes_that_come_and_go_over_a_weak_motor_end_in_a_trip(make):
+  """the request goes below -0.5 and back in one slowing, each time too short for a trip alone; the next slowing starts at 0"""
+  truck, n = make(), 0
+  cc = truck.ci.CC
+  truck.run(0.5, [20.] * 40)
+  while cc._motor_short_until == 0 and n < 10:
+    n += 1
+    sent = truck.run(-0.2, [20.] * 120, pitch_of(0.1), a_ego=0.1)
+    if cc._motor_short_until == 0:
+      assert sent[-1].brake == 0 and truck.run(-0.6, [20.] * 40, a_ego=-0.6)[-1].brake == 1
+  assert 2 <= n <= 4 and cc.brake_request
+  truck = make()
+  for _ in range(10):
+    truck.run(-0.2, [20.] * 120, a_ego=0.1)
+    truck.run(0.2, [20.] * 40)
+  assert truck.ci.CC._motor_short_until == 0
+
+
+def test_the_planner_covers_a_motor_at_half_power(make):
+  """too little for a trip on a flat road: the truck goes too fast, the request goes below -0.5 and the brakes come"""
+  for share in (0., 0.5):
+    truck = make()
+    truck.run(0.5, [12.] * 40)
+    _, bits, missing = drive(truck, share, 12., react=0.5, seconds=12.)
+    assert missing < 0.6
+
+
+@pytest.mark.parametrize("up,bit", [(0.45, 1), (0.8, 0)])
+def test_the_bit_at_a_trip_uphill(make, up, bit):
+  """our slope is between the stock limits: the bit comes at the trip and stays. Steeper the stock rule wants no bit: no flash"""
+  truck = make()
+  sent = truck.run(-0.3, [20.] * 1000, pitch_of(up), a_ego=0.2)
+  assert truck.ci.CC._motor_short_until > 0 and sent[-1].brake == bit
+  assert sum(a.brake != b.brake for a, b in zip(sent, sent[1:], strict=False)) == bit
+
+
+def test_the_slow_change_from_driving_to_slowing_is_no_trip(make):
+  """the truck takes its drive torque away at about 1 m/s^3"""
+  truck, a = make(), 1.2
+  truck.run(1.2, [20.] * 100)
+  while a > -0.3:
+    truck.run(-0.3, [20.] * 2, a_ego=a)
+    a -= 0.02
+  truck.run(-0.3, [20.] * 1000)
+  assert truck.ci.CC._motor_short_until == 0
+
+
+def test_no_trip_when_the_motor_is_not_asked_alone(make):
+  """brakes on, request above 0, walking speed, openpilot off, opt-out"""
+  for on, request, v, a in ((True, -0.8, 20., 0.5), (True, 0.1, 20., 1.5), (True, -0.02, 1.5, 0.5), (False, -0.3, 20., 0.5)):
+    truck = make(on)
+    truck.run(request, [v] * 1500, a_ego=a)
+    assert truck.ci.CC._motor_short_until == 0, (request, v)
+  truck = make()
+  truck.run(-0.1, [1.5] * 1500, pitch_of(1.5), a_ego=0.5)   # walking speed uphill, no bit
+  assert truck.ci.CC._motor_short_until == 0 and not truck.ci.CC.brake_request
+  truck = make()
+  off = structs.CarControl(orientationNED=[0., 0., 0.]).as_reader()
+  for _ in range(1500):
+    truck.ci.apply(off, 0)
+  assert truck.ci.CC._motor_short_until == 0
+
+
+def test_an_unknown_acceleration_is_too_weak_and_does_not_stay(make):
+  truck = make()
+  cc = truck.ci.CC
+  assert not cc._motor_too_weak(False, False, 0.5, NAN) and not cc._motor_too_weak(True, True, -0.3, -0.3)
+  assert cc._motor_too_weak(True, True, -0.3, NAN)
+  assert not cc._motor_too_weak(False, False, 0.5, 0.5) and not cc._motor_too_weak(True, True, -0.3, 0.4)
 
 
 # --- toggle and telemetry

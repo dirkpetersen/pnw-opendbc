@@ -142,6 +142,13 @@ def motor_first_brake_bit(brake: bool, request: float, accel_pitch_compensated: 
 MOTOR_FIRST_KEY = "DisableFordSmootherBrakeLights"  # brakelamp2pnw: the opt-out toggle
 MOTOR_FIRST_LOG_FRAMES = int(10. / DT_CTRL)  # brakelamp2pnw: at most one line per 10 s about a fault
 
+# motorshort3pnw: the live check of the motor braking, chosen for 0 trips in the 23 minutes of our recordings where the motor slows alone
+MOTOR_SHORT_JERK = 0.7  # m/s^3, the truck takes the drive torque away slowly: so fast we expect the slowing at least
+MOTOR_SHORT_MARGIN = 0.15  # m/s^2, less missing slowing than this does not count
+MOTOR_SHORT_SPEED = 0.4  # m/s, so much speed not taken away (over the margin) is a trip
+MOTOR_SHORT_FRAMES = int(300. / DT_CTRL)  # then the stock rule for so long: at most one trip in 5 minutes
+MOTOR_SHORT_WHY = "motor slowed less than asked"
+
 LKA_LC_ENGAGED = (2, 3)  # lkafwd2pnw: LatCtlSte_D_Stat ContLatControlInProgress, RampOut
 # lkafwd2pnw: 250 ms at 100 Hz of camera frames on bus 2 with none forwarded to bus 0, counted once the last echo is
 # older than CarState.LKA_ECHO_MAX_AGE_NS (350 ms): own frame again about 0.6 s after the last one, under the PSCM's 1 s
@@ -204,6 +211,8 @@ class CarController(CarControllerBase):
     self._motor_first_state = "OFF"   # the last logged state of the rule; first line after 10 s, when all messages had time to come
     self._motor_first_state_frame = 0
     self._motor_first_tele: dict = {}
+    self._motor_short_expected = self._motor_short_speed = 0.   # motorshort3pnw: m/s^2 and m/s
+    self._motor_short_until = 0   # the frame until which the stock rule applies after a trip
     self._nonfinite_logged: set[str] = set()
     self._lat_neutral_frame = False   # our lateral path failed: the stock path starts with one mode 0 frame
     self._truck_bars_last = None     # the camera's (gap, bars) of the last frame
@@ -570,6 +579,18 @@ class CarController(CarControllerBase):
         self._motor_first_err_frame = self.frame
         carlog.exception("brakelamp2pnw: DisableFordSmootherBrakeLights unreadable, the stock brake rule applies")
 
+  def _motor_too_weak(self, asks: bool, slows: bool, request: float, a_ego: float) -> bool:
+    """motorshort3pnw: the motor alone is asked to slow (asks) and the speed stays too high. aEgo is noisy, its sum is not. It is the real
+    slowing, as the request: no slope in it. The sum waits while the brakes help and is new for each slowing (slows), so that a weak motor
+    cannot make the brake bit go on and off. Not finite = too weak."""
+    dt = CarControllerParams.ACC_CONTROL_STEP * DT_CTRL
+    self._motor_short_expected = max(request if asks else a_ego, self._motor_short_expected - MOTOR_SHORT_JERK * dt)
+    if asks:   # 0. is the second argument: max(nan, 0.) is nan
+      self._motor_short_speed = max(self._motor_short_speed + (a_ego - self._motor_short_expected - MOTOR_SHORT_MARGIN) * dt, 0.)
+    elif not slows:
+      self._motor_short_speed = 0.
+    return not self._motor_short_speed <= MOTOR_SHORT_SPEED
+
   def _motor_first_step(self, CC, CS, brake_last: bool, request: float, accel: float, accel_pitch_compensated: float, gas: float,
                         st_gas: float) -> float:
     """brakelamp2pnw: sets self.brake_request (it holds the stock rule's bit) and returns the gas to send. Toggle OFF: changes neither."""
@@ -583,7 +604,15 @@ class CarController(CarControllerBase):
 
     # a switch must not change the bit or the gas in a braking: only when nothing asks for slowing, or when both rules brake and
     # send the same gas (off below -0.5, no regen bias from 0 up: a long downgrade at cruise speed)
-    off_why = CS.batt_limit if self._motor_first_wanted else self._motor_first_read_err   # an opt-out has no reason
+    # motorshort3pnw: under 2 m/s the threshold is 0, as in the stock rule. A trip does not wait for the switch below
+    slows = self._motor_first and CC.longActive and request < 0.
+    if self._motor_too_weak(slows and not brake and v_ego > 2., slows, request, CS.out.aEgo):
+      self._motor_first, self._motor_short_until = False, self.frame + MOTOR_SHORT_FRAMES
+      self.brake_request = not accel_pitch_compensated > 0.3   # there the stock rule takes the bit off again
+      carlog.warning(f"motorshort3pnw: {MOTOR_SHORT_WHY}: asked {request:.2f}, aEgo {CS.out.aEgo:.2f}, {v_ego:.1f} m/s, " +
+                     f"limit {regen_cap:.0f} Nm: stock rule for 5 minutes")
+    short_why = MOTOR_SHORT_WHY if self.frame < self._motor_short_until else ""
+    off_why = (CS.batt_limit or short_why) if self._motor_first_wanted else self._motor_first_read_err   # an opt-out has no reason
     wanted = self._motor_first_wanted and not off_why
     if not CC.longActive or (request > 0. and accel_pitch_compensated > 0.) or \
        (brake and self.brake_request and (gas == CarControllerParams.INACTIVE_GAS or request >= 0.)):
