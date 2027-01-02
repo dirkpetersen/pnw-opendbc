@@ -67,7 +67,7 @@ class CarState(CarStateBase):
     self._regen_cap_wanted = PnwVehicle(CP).motor_first_braking
     # brakelamplimits2pnw: why the motor cannot be trusted to slow the truck alone, "" = it can. carcontroller.py then runs the stock rule
     self.batt_limit = "battery state not received"
-    self._batt_high = self._batt_cold = False
+    self._batt_high = self._batt_charged = self._batt_cold = False
     self._batt_bad, self._batt_bad_ns = "", 0   # the last fault and its time
     self.lane_change_disp_stock: dict | None = None  # lanechgui2pnw: the camera's LaneChange_Disp; None = never seen or stale
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
@@ -189,9 +189,10 @@ class CarState(CarStateBase):
     return max(cap, self.regen_cap - self.REGEN_CAP_STEP)
 
   def _read_batt_limit(self, cp) -> str:
-    """brakelamplimits2pnw: 0x167 was never recorded with a full or a cold battery. Missing, old or invalid data is a limit too, and after
-    old or invalid data the next 10 s, so that it cannot switch to and fro. Never makes canValid false:
-    ignore_alive (ENERGY_MSGS), and indexed only after the `in` check."""
+    """brakelamplimits2pnw: 0x167 was never recorded with a full battery, or with a cold one over 55 %. Missing, old or invalid data is
+    a limit too, and after old or invalid data the next 10 s, so that it cannot switch to and fro. Never makes canValid false:
+    ignore_alive (ENERGY_MSGS), and indexed only after the `in` check.
+    coldbrake3pnw: at 3.5 C and 54 % the motor gave all that was asked, to -1700 Nm of the -2640 in 0x167 (BRAKELAMP2PNW.md, Cold battery)."""
     msg = "Battery_Traction_4_FD1"
     if msg not in cp.vl or cp.ts_nanos[msg]["BattTrac_Te_Actl"] == 0:
       return "battery state not received"
@@ -210,8 +211,12 @@ class CarState(CarStateBase):
         return self._batt_bad
       self._batt_bad = ""
     self._batt_high = soc > (93. if self._batt_high else 95.)
-    self._batt_cold = temp < 8. or (self._batt_cold and temp <= 10.)
-    return "battery over 95 %" if self._batt_high else "battery under 8 C" if self._batt_cold else ""
+    self._batt_charged = soc > (53. if self._batt_charged else 55.)
+    cold, warm = (8., 10.) if self._batt_charged else (3.5, 4.)
+    self._batt_cold = temp < cold or (self._batt_cold and temp <= warm)
+    if self._batt_high:
+      return "battery over 95 %"
+    return ("battery under 8 C and over 55 %" if self._batt_charged else "battery under 3.5 C") if self._batt_cold else ""
 
   def _read_pscm_lc_state(self, cp) -> int | None:
     """lkafwd2pnw: LatCtlSte_D_Stat, or None while it was never received or is stale. The parser returns

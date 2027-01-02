@@ -419,7 +419,8 @@ def battery(soc, temp):
   return CanData(*CANPacker("ford_lincoln_base_pt").make_can_msg("Battery_Traction_4_FD1", 0, {"BattTracSoc2_Pc_Actl": soc, "BattTrac_Te_Actl": temp}))
 
 
-HIGH, COLD, INVALID, OLD = "battery over 95 %", "battery under 8 C", "battery state invalid", "battery state older than 5 s"
+HIGH, INVALID, OLD = "battery over 95 %", "battery state invalid", "battery state older than 5 s"
+COLD, COLD_CHARGED = "battery under 3.5 C", "battery under 8 C and over 55 %"
 NEVER = "battery state not received"
 
 
@@ -427,8 +428,12 @@ def test_battery_limits_with_a_gap_from_the_can_frames():
   ci, t = car(), 0
   assert ci.CS.batt_limit == NEVER
   for soc, temp, want in ((58., 14.5, ""), (95., 14.5, ""), (95.1, 14.5, HIGH), (93.1, 14.5, HIGH), (93., 14.5, ""), (94.9, 14.5, ""),
-                          (58., 8., ""), (58., 7.5, COLD), (58., 10., COLD), (58., 10.5, ""), (58., 8., ""), (96., 7., HIGH), (90., 9., COLD),
-                          (0., -50., COLD), (58., 14.5, "")):
+                          (58., 8., ""), (58., 7.5, COLD_CHARGED), (58., 10., COLD_CHARGED), (58., 10.5, ""), (58., 8., ""), (96., 7., HIGH),
+                          (90., 9., COLD_CHARGED), (0., -50., COLD), (58., 14.5, ""),
+                          # coldbrake3pnw: under 55 % charge (back at 53 %) the limit is 3.5 C (back over 4 C)
+                          (54., 8., ""), (54., 7.5, COLD_CHARGED), (53.01, 6., COLD_CHARGED), (53., 6., ""), (55., 3.5, ""), (55., 3., COLD), (50., 4., COLD),
+                          (50., 4.5, ""), (50., 3.5, ""), (55.01, 7.5, COLD_CHARGED), (54., 7.5, COLD_CHARGED), (53., 4., COLD), (53., 4.5, ""),
+                          (55.01, 8., ""), (54., 7.5, COLD_CHARGED), (53., 7.5, "")):
     t += 100_000_000
     ci.update([(t, [battery(soc, temp)])])
     assert ci.CS.batt_limit == want, (soc, temp)
@@ -461,6 +466,44 @@ def test_after_bad_battery_data_ten_seconds_of_good_data(bad):
   for k in range(20):   # comes and goes: no change to and fro
     assert all(limit == INVALID for _, limit in run(300 + 10 * k, 305 + 10 * k, (58., 461.)))
     assert all(limit == INVALID for _, limit in run(305 + 10 * k, 310 + 10 * k, (58., 14.5)))
+
+
+def test_a_cold_battery_does_not_switch_to_and_fro():
+  """the steps of the signals around each border: 0.5 C and 0.01 %"""
+  for a, b in (((50., 3.), (50., 4.)), ((55., 7.), (55.01, 7.)), ((54., 7.5), (54., 10.))):
+    ci, limits = car(), []
+    for i in range(1, 200):
+      ci.update([(i * 100_000_000, [battery(*(a if i % 2 else b))])])
+      limits.append(ci.CS.batt_limit != "")
+    assert sum(x != y for x, y in zip(limits[1:], limits[2:], strict=False)) <= 1 and limits[-1] is (a != (54., 7.5))
+
+
+@pytest.mark.parametrize("bad,want", [((163.82, 5.), INVALID), ((50., 461.), INVALID), ((50., 461.5), INVALID), ((0., -50.), COLD), (None, OLD)])
+def test_bad_data_from_a_cold_battery_is_the_stock_rule(bad, want):
+  ci = car()
+  for i in range(1, 300):
+    ci.update([(i * 100_000_000, [battery(50., 5.)] if i < 50 or i >= 150 else [battery(*bad)] if bad else [])])
+    limit = ci.CS.batt_limit
+    if i < 50 or i >= 250:
+      assert limit == "", i
+    elif 110 <= i < (150 if want == COLD else 249):   # after a fault 10 s of good data
+      assert limit == want, i
+
+
+@pytest.mark.parametrize("soc,temp,runs", [(50., 5., True), (50., 3., False), (90., 5., False)])
+def test_a_cold_battery_from_the_can_frames_to_the_brake_bit(make, soc, temp, runs):
+  """the real CarState and CarController, light slowing that the motor can do"""
+  truck = make(on=False)
+  cc, cs = truck.ci.CC, truck.ci.CS
+  cc._motor_first_wanted = True
+  for i in range(1, 400):
+    truck.ci.update([(i * 10_000_000, can_frames(-2300, 0) + [battery(soc, temp)])])
+  assert cs.regen_cap == -2300.
+  truck.run(0.5, [30.] * 40)
+  assert truck.run(-0.3, [30.] * 60)[-1].brake == (0 if runs else 1) and cc._motor_first is runs
+  for i in range(400, 700):   # the motor limit goes away in the cold: the brake bit comes, the rule needs no new reason
+    truck.ci.update([(i * 10_000_000, can_frames(0, 0) + [battery(soc, temp)])])
+  assert truck.run(-0.3, [30.] * 60)[-1].brake == 1
 
 
 @pytest.mark.parametrize("gap,ends", [(50, False), (12, False), (10, True)])   # x 0.1 s
